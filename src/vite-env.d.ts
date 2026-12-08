@@ -1,0 +1,18 @@
+/// <reference types="vite/client" />
+
+interface ImportMetaEnv {
+  readonly VITE_APP_NAME?: string;
+  readonly VITE_MAP_STYLE_DAY?: string;
+  readonly VITE_MAP_STYLE_NIGHT?: string;
+  readonly VITE_OSRM_URL?: string;
+  readonly VITE_GEOCODER_URL?: string;
+  readonly VITE_TOMTOM_KEY?: string;
+  readonly VITE_SUPABASE_URL?: string;
+  readonly VITE_SUPABASE_ANON_KEY?: string;
+  readonly VITE_DEFAULT_LNG?: string;
+  readonly VITE_DEFAULT_LAT?: string;
+}
+
+interface ImportMeta {
+  readonly env: ImportMetaEnv;
+}
