@@ -24,7 +24,7 @@ const isLive = (r: Report) => new Date(r.expires_at).getTime() > Date.now();
 function loadSettings(): Settings {
   const saved = JSON.parse(localStorage.getItem('settings') || '{}');
   return {
-    dark: saved.dark ?? matchMedia('(prefers-color-scheme: dark)').matches,
+    dark: saved.dark ?? true,
     traffic: saved.traffic ?? false,
     imperial: saved.imperial ?? defaultImperial(),
     muted: localStorage.getItem('muted') === '1',
@@ -446,7 +446,11 @@ export default function App() {
 
       {mode !== 'preview' && (
         <button className="fab report-fab" onClick={() => setSheet('report')} aria-label="Report">
-          <span>⚠️</span>
+          <svg viewBox="0 0 24 24" width="32" height="32" aria-hidden>
+            <path d="M12 3.5 L21.5 19.5 H2.5 Z" fill="#fff" stroke="#fff" strokeWidth="3" strokeLinejoin="round" />
+            <rect x="10.9" y="8.5" width="2.2" height="6.2" rx="1.1" fill="#ff9e1b" />
+            <circle cx="12" cy="17" r="1.3" fill="#ff9e1b" />
+          </svg>
         </button>
       )}
 
@@ -454,10 +458,6 @@ export default function App() {
         <div className="demo-pill" onClick={() => setSheet('profile')}>
           {APP_NAME} · demo mode
         </div>
-      )}
-
-      {mode === 'browse' && (
-        <div className="hint">Search or long-press the map to pick a destination</div>
       )}
 
       {mode === 'preview' && dest && (

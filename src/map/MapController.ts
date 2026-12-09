@@ -1,9 +1,12 @@
 import type { Feature, FeatureCollection } from 'geojson';
-import { Map as MLMap, Marker, setWorkerUrl, type ExpressionSpecification, type GeoJSONSource } from 'maplibre-gl';
+import { AttributionControl, Map as MLMap, Marker, setWorkerUrl, type ExpressionSpecification, type GeoJSONSource } from 'maplibre-gl';
 // MapLibre v6 ships its web worker as a separate file; let Vite emit it and point MapLibre at it.
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import { MAP_STYLE_DAY, MAP_STYLE_NIGHT, TOMTOM_KEY } from '../config';
+import { buildStyle } from './style';
+
+const styleFor = (dark: boolean) => (dark ? MAP_STYLE_NIGHT || buildStyle('night') : MAP_STYLE_DAY || buildStyle('day'));
 import { boundsOf } from '../lib/geo';
 import { REPORT_TYPES } from '../lib/reportTypes';
 import type { Bounds, Fix, LngLat, Report, Route } from '../types';
@@ -35,12 +38,13 @@ export class MapController {
     this.dark = dark;
     this.map = new MLMap({
       container,
-      style: dark ? MAP_STYLE_NIGHT : MAP_STYLE_DAY,
+      style: styleFor(dark),
       center,
       zoom: 13,
       maxPitch: 70,
-      attributionControl: { compact: true },
+      attributionControl: false,
     });
+    this.map.addControl(new AttributionControl({ compact: true }), 'top-left');
 
     const m = this.map;
     m.on('style.load', () => this.installLayers());
@@ -102,8 +106,8 @@ export class MapController {
 
     if (!m.getSource('routes')) {
       m.addSource('routes', { type: 'geojson', data: this.routesFC() });
-      const width: ExpressionSpecification = ['interpolate', ['exponential', 1.5], ['zoom'], 10, 4, 15, 9, 19, 26];
-      const casing: ExpressionSpecification = ['interpolate', ['exponential', 1.5], ['zoom'], 10, 7, 15, 13, 19, 34];
+      const width: ExpressionSpecification = ['interpolate', ['exponential', 1.5], ['zoom'], 10, 5, 15, 11, 19, 32];
+      const casing: ExpressionSpecification = ['interpolate', ['exponential', 1.5], ['zoom'], 10, 9, 15, 17, 19, 42];
       m.addLayer(
         {
           id: 'route-alt',
@@ -111,7 +115,7 @@ export class MapController {
           source: 'routes',
           filter: ['==', ['get', 'active'], false],
           layout: { 'line-cap': 'round', 'line-join': 'round' },
-          paint: { 'line-color': this.dark ? '#5b6b8c' : '#9aa9c6', 'line-width': width },
+          paint: { 'line-color': this.dark ? '#56627c' : '#a7b4cc', 'line-width': width },
         },
         firstSymbol,
       );
@@ -122,7 +126,7 @@ export class MapController {
           source: 'routes',
           filter: ['==', ['get', 'active'], true],
           layout: { 'line-cap': 'round', 'line-join': 'round' },
-          paint: { 'line-color': '#0b3d91', 'line-width': casing },
+          paint: { 'line-color': this.dark ? '#0a3d63' : '#1580c8', 'line-width': casing },
         },
         firstSymbol,
       );
@@ -133,7 +137,7 @@ export class MapController {
           source: 'routes',
           filter: ['==', ['get', 'active'], true],
           layout: { 'line-cap': 'round', 'line-join': 'round' },
-          paint: { 'line-color': '#2f80ff', 'line-width': width },
+          paint: { 'line-color': '#3cc4ff', 'line-width': width },
         },
         firstSymbol,
       );
@@ -174,7 +178,7 @@ export class MapController {
   setDark(dark: boolean) {
     if (dark === this.dark) return;
     this.dark = dark;
-    this.map.setStyle(dark ? MAP_STYLE_NIGHT : MAP_STYLE_DAY, { diff: false });
+    this.map.setStyle(styleFor(dark), { diff: false });
   }
 
   setTraffic(on: boolean) {
@@ -193,7 +197,9 @@ export class MapController {
     if (!this.user) {
       const el = document.createElement('div');
       el.className = 'user-puck';
-      el.innerHTML = '<div class="user-puck-arrow"></div>';
+      el.innerHTML =
+        '<div class="puck-dot"><div class="puck-heading"></div></div>' +
+        '<svg class="puck-nav" viewBox="0 0 40 40"><path d="M20 3 L35 35 L20 27 L5 35 Z" fill="#3cc4ff" stroke="#fff" stroke-width="3" stroke-linejoin="round"/></svg>';
       this.user = new Marker({ element: el, rotationAlignment: 'map', pitchAlignment: 'map' })
         .setLngLat(fix.coord)
         .addTo(this.map);

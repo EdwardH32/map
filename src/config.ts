@@ -2,9 +2,10 @@ const env = import.meta.env;
 
 export const APP_NAME = env.VITE_APP_NAME || 'Roam';
 
-// Free OpenStreetMap vector tiles. Swap for Protomaps / MapTiler / self-hosted later.
-export const MAP_STYLE_DAY = env.VITE_MAP_STYLE_DAY || 'https://tiles.openfreemap.org/styles/liberty';
-export const MAP_STYLE_NIGHT = env.VITE_MAP_STYLE_NIGHT || 'https://tiles.openfreemap.org/styles/dark';
+// Map look comes from src/map/style.ts (custom night/day themes on OpenFreeMap tiles).
+// Set these only to use a completely different hosted style JSON instead.
+export const MAP_STYLE_DAY = env.VITE_MAP_STYLE_DAY || '';
+export const MAP_STYLE_NIGHT = env.VITE_MAP_STYLE_NIGHT || '';
 
 // OSRM routing. The public demo server is for testing only. Self-host for real use.
 export const OSRM_URL = (env.VITE_OSRM_URL || 'https://router.project-osrm.org').replace(/\/$/, '');

@@ -88,6 +88,7 @@ export function SearchBar({ near, onPick, onProfile, points }: Props) {
           {points != null ? <b>{points}</b> : '👤'}
         </button>
       </div>
+      {!focused && <div className="search-hint">Long-press the map to drive anywhere</div>}
       {focused && (list.length > 0 || err) && (
         <ul className="results">
           {err && <li className="muted">{err}</li>}
