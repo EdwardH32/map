@@ -85,7 +85,7 @@ export class MapController {
 
   private installLayers() {
     const m = this.map;
-    if (m.getLayer('building-3d')) m.setLayoutProperty('building-3d', 'visibility', this.buildings3d ? 'visible' : 'none');
+    this.applyBuildings3d();
     const firstSymbol = m.getStyle().layers?.find((l) => l.type === 'symbol')?.id;
 
     if (TOMTOM_KEY && !m.getSource('traffic')) {
@@ -187,7 +187,13 @@ export class MapController {
 
   setBuildings3d(on: boolean) {
     this.buildings3d = on;
-    if (this.map.getLayer('building-3d')) this.map.setLayoutProperty('building-3d', 'visibility', on ? 'visible' : 'none');
+    this.applyBuildings3d();
+  }
+
+  private applyBuildings3d() {
+    for (const id of ['building-shadow', 'building-3d', 'building-roof']) {
+      if (this.map.getLayer(id)) this.map.setLayoutProperty(id, 'visibility', this.buildings3d ? 'visible' : 'none');
+    }
   }
 
   /** Toggle between flat top-down and a tilted 3D view. Returns true if now tilted. */

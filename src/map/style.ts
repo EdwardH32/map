@@ -28,8 +28,10 @@ interface Palette {
   waterLine: string;
   building: string;
   buildingLine: string;
-  /** 3D building colors: short → tall */
-  extrude: [string, string, string];
+  /** 3D buildings, soft "cartoon" look */
+  wall: string;
+  roof: string;
+  shadow: string;
   boundary: string;
   rail: string;
   path: string;
@@ -63,7 +65,9 @@ const PALETTES: Record<Theme, Palette> = {
     waterLine: '#1a3d5e',
     building: '#283044',
     buildingLine: '#323b52',
-    extrude: ['#2a3347', '#343f58', '#43506e'],
+    wall: '#424e6b',
+    roof: '#56647f',
+    shadow: '#0b0e15',
     boundary: '#55607a',
     rail: '#3a4357',
     path: '#3b4559',
@@ -95,7 +99,9 @@ const PALETTES: Record<Theme, Palette> = {
     waterLine: '#8dc2ea',
     building: '#e5dfd2',
     buildingLine: '#d5cdbd',
-    extrude: ['#e8e2d6', '#ddd6c8', '#cfc8ba'],
+    wall: '#eef0f4',
+    roof: '#f7f8fa',
+    shadow: '#7d7466',
     boundary: '#a99fb8',
     rail: '#c9c3b6',
     path: '#d8d1c2',
@@ -177,6 +183,11 @@ const sortKey: ExpressionSpecification = [
   'match', roadClass,
   'motorway', 7, 'trunk', 6, 'primary', 5, 'secondary', 4, 'tertiary', 3, 'minor', 2, 1,
 ];
+
+/** Height that animates from 0 at the 3D min zoom to full one zoom level later. */
+function grow(h: ExpressionSpecification): ExpressionSpecification {
+  return ['interpolate', ['linear'], ['zoom'], BUILDINGS_3D_MINZOOM, 0, BUILDINGS_3D_MINZOOM + 1, h];
+}
 
 export function buildStyle(theme: Theme): StyleSpecification {
   const c = PALETTES[theme];
@@ -320,8 +331,24 @@ export function buildStyle(theme: Theme): StyleSpecification {
     ...roadLayers('bridge'),
 
     /* ---------------------------- 3D buildings ---------------------------- */
-    // Heights come from OpenStreetMap (height / building:levels); buildings with
-    // no data get a default ~5 m. Works anywhere the tiles cover (whole planet).
+    // Soft "cartoon" 3D, like the regular (non-satellite) 3D view in big map apps:
+    // shaded walls, a bright roof cap with a light rim, and a soft ground shadow.
+    // Heights come from OpenStreetMap; buildings with no data get ~5 m.
+    {
+      id: 'building-shadow',
+      type: 'fill',
+      source: 'omt',
+      'source-layer': 'building',
+      minzoom: BUILDINGS_3D_MINZOOM,
+      filter: ['!=', ['get', 'hide_3d'], true],
+      paint: {
+        'fill-color': c.shadow,
+        'fill-opacity': ['interpolate', ['linear'], ['zoom'], BUILDINGS_3D_MINZOOM, 0, BUILDINGS_3D_MINZOOM + 1, theme === 'night' ? 0.55 : 0.28],
+        'fill-translate': ['interpolate', ['exponential', 2], ['zoom'], 15, ['literal', [1.5, 1.5]], 18, ['literal', [9, 9]]],
+        'fill-translate-anchor': 'viewport',
+        'fill-antialias': false,
+      },
+    },
     {
       id: 'building-3d',
       type: 'fill-extrusion',
@@ -330,21 +357,28 @@ export function buildStyle(theme: Theme): StyleSpecification {
       minzoom: BUILDINGS_3D_MINZOOM,
       filter: ['!=', ['get', 'hide_3d'], true],
       paint: {
-        'fill-extrusion-color': [
-          'interpolate', ['linear'], ['coalesce', ['get', 'render_height'], 5],
-          0, c.extrude[0],
-          40, c.extrude[1],
-          150, c.extrude[2],
-        ],
+        'fill-extrusion-color': c.wall,
         // Buildings "grow" out of the ground as you zoom in.
-        'fill-extrusion-height': [
-          'interpolate', ['linear'], ['zoom'],
-          BUILDINGS_3D_MINZOOM, 0,
-          BUILDINGS_3D_MINZOOM + 1, ['coalesce', ['get', 'render_height'], 5],
-        ],
+        'fill-extrusion-height': grow(['coalesce', ['get', 'render_height'], 5]),
         'fill-extrusion-base': ['coalesce', ['get', 'render_min_height'], 0],
-        'fill-extrusion-opacity': theme === 'night' ? 0.92 : 0.85,
+        'fill-extrusion-opacity': 1,
         'fill-extrusion-vertical-gradient': true,
+      },
+    },
+    {
+      // Thin bright slab on top of each building: makes roofs pop and draws a light rim.
+      id: 'building-roof',
+      type: 'fill-extrusion',
+      source: 'omt',
+      'source-layer': 'building',
+      minzoom: BUILDINGS_3D_MINZOOM,
+      filter: ['!=', ['get', 'hide_3d'], true],
+      paint: {
+        'fill-extrusion-color': c.roof,
+        'fill-extrusion-base': grow(['coalesce', ['get', 'render_height'], 5]),
+        'fill-extrusion-height': grow(['+', ['coalesce', ['get', 'render_height'], 5], 0.8]),
+        'fill-extrusion-opacity': 1,
+        'fill-extrusion-vertical-gradient': false,
       },
     },
 
@@ -481,8 +515,8 @@ export function buildStyle(theme: Theme): StyleSpecification {
     glyphs: GLYPHS,
     light:
       theme === 'night'
-        ? { anchor: 'viewport', color: '#b9d4ff', intensity: 0.45, position: [1.2, 200, 35] }
-        : { anchor: 'viewport', color: '#ffffff', intensity: 0.35, position: [1.2, 200, 35] },
+        ? { anchor: 'viewport', color: '#d6e2ff', intensity: 0.4, position: [1.15, 300, 40] }
+        : { anchor: 'viewport', color: '#ffffff', intensity: 0.15, position: [1.15, 300, 40] },
     sources: { omt: { type: 'vector', url: TILES } },
     layers,
   };
