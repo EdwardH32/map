@@ -190,13 +190,14 @@ export function ProfileSheet({
 export interface Settings {
   dark: boolean;
   traffic: boolean;
+  buildings3d: boolean;
   imperial: boolean;
   muted: boolean;
   sim: boolean;
   simMult: number;
 }
 
-type BoolKey = 'dark' | 'traffic' | 'imperial' | 'muted' | 'sim';
+type BoolKey = 'dark' | 'traffic' | 'buildings3d' | 'imperial' | 'muted' | 'sim';
 
 function Toggle({ s, set, k, label, hint }: { s: Settings; set: (p: Partial<Settings>) => void; k: BoolKey; label: string; hint?: string }) {
   return (
@@ -231,6 +232,7 @@ export function SettingsSheet({
         label="Live traffic"
         hint={trafficAvailable ? 'TomTom traffic flow overlay' : 'Set VITE_TOMTOM_KEY to enable'}
       />
+      <Toggle s={s} set={set} k="buildings3d" label="3D buildings" hint="Turn off if the map feels slow on an older phone" />
       <Toggle s={s} set={set} k="imperial" label="Miles & feet" />
       <Toggle s={s} set={set} k="muted" label="Mute voice" />
       <Toggle s={s} set={set} k="sim" label="Simulate driving" hint="Fakes GPS along the route. For testing at your desk." />

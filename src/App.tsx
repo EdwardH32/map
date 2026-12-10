@@ -26,6 +26,7 @@ function loadSettings(): Settings {
   return {
     dark: saved.dark ?? true,
     traffic: saved.traffic ?? false,
+    buildings3d: saved.buildings3d ?? true,
     imperial: saved.imperial ?? defaultImperial(),
     muted: localStorage.getItem('muted') === '1',
     sim: false,
@@ -38,7 +39,7 @@ export default function App() {
   const ctlRef = useRef<MapController | null>(null);
 
   const [settings, setSettings] = useState<Settings>(loadSettings);
-  const { dark, traffic, imperial, sim, simMult } = settings;
+  const { dark, traffic, buildings3d, imperial, sim, simMult } = settings;
 
   const [mode, setMode] = useState<Mode>('browse');
   const modeRef = useRef(mode);
@@ -50,6 +51,7 @@ export default function App() {
   const route: Route | null = routes[activeIdx] ?? null;
   const [prog, setProg] = useState<Progress | null>(null);
   const [following, setFollowing] = useState(true);
+  const [tilted, setTilted] = useState(false);
 
   const gps = useGeolocation();
   const [simFix, setSimFix] = useState<Fix | null>(null);
@@ -84,7 +86,7 @@ export default function App() {
   const updateSettings = (patch: Partial<Settings>) => {
     setSettings((s) => {
       const next = { ...s, ...patch };
-      localStorage.setItem('settings', JSON.stringify({ dark: next.dark, traffic: next.traffic, imperial: next.imperial }));
+      localStorage.setItem('settings', JSON.stringify({ dark: next.dark, traffic: next.traffic, buildings3d: next.buildings3d, imperial: next.imperial }));
       return next;
     });
     if (patch.muted != null) setMuted(patch.muted);
@@ -110,6 +112,7 @@ export default function App() {
     ctl.onReportClick = (r) => handlers.current.reportClick(r);
     ctl.onViewChange = () => handlers.current.viewChange();
     ctl.onUserMove = () => setFollowing(false);
+    ctl.onPitchChange = setTilted;
     return () => {
       ctl.destroy();
       ctlRef.current = null;
@@ -119,6 +122,7 @@ export default function App() {
 
   useEffect(() => ctlRef.current?.setDark(dark), [dark]);
   useEffect(() => ctlRef.current?.setTraffic(traffic), [traffic]);
+  useEffect(() => ctlRef.current?.setBuildings3d(buildings3d), [buildings3d]);
 
   // Fly to the user the first time we get a GPS fix.
   useEffect(() => {
@@ -437,6 +441,11 @@ export default function App() {
         <button className="fab" onClick={() => setSheet('settings')} aria-label="Settings">
           ⚙️
         </button>
+        {mode !== 'nav' && (
+          <button className="fab fab-text" onClick={() => setTilted(ctlRef.current?.toggleTilt() ?? false)} aria-label="Toggle 3D view">
+            {tilted ? '2D' : '3D'}
+          </button>
+        )}
         {(mode !== 'nav' || !following) && (
           <button className="fab" onClick={recenter} aria-label="Recenter">
             🎯

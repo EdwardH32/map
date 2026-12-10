@@ -22,6 +22,7 @@ export class MapController {
   private activeIdx = 0;
   private remaining: LngLat[] | null = null;
   private trafficOn = false;
+  private buildings3d = true;
   private dark: boolean;
   private user: Marker | null = null;
   private dest: Marker | null = null;
@@ -33,6 +34,7 @@ export class MapController {
   onUserMove?: () => void;
   onReportClick?: (r: Report) => void;
   onViewChange?: () => void;
+  onPitchChange?: (tilted: boolean) => void;
 
   constructor(container: HTMLElement, center: LngLat, dark: boolean) {
     this.dark = dark;
@@ -63,6 +65,7 @@ export class MapController {
     m.on('pitchstart', userMoved);
 
     m.on('moveend', () => this.onViewChange?.());
+    m.on('pitchend', () => this.onPitchChange?.(m.getPitch() > 10));
 
     // Touch long-press → same as right-click.
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -82,6 +85,7 @@ export class MapController {
 
   private installLayers() {
     const m = this.map;
+    if (m.getLayer('building-3d')) m.setLayoutProperty('building-3d', 'visibility', this.buildings3d ? 'visible' : 'none');
     const firstSymbol = m.getStyle().layers?.find((l) => l.type === 'symbol')?.id;
 
     if (TOMTOM_KEY && !m.getSource('traffic')) {
@@ -179,6 +183,27 @@ export class MapController {
     if (dark === this.dark) return;
     this.dark = dark;
     this.map.setStyle(styleFor(dark), { diff: false });
+  }
+
+  setBuildings3d(on: boolean) {
+    this.buildings3d = on;
+    if (this.map.getLayer('building-3d')) this.map.setLayoutProperty('building-3d', 'visibility', on ? 'visible' : 'none');
+  }
+
+  /** Toggle between flat top-down and a tilted 3D view. Returns true if now tilted. */
+  toggleTilt(): boolean {
+    const m = this.map;
+    const tilted = m.getPitch() > 10;
+    if (tilted) {
+      m.easeTo({ pitch: 0, bearing: 0, duration: 700 });
+    } else {
+      m.easeTo({ pitch: 60, zoom: Math.max(m.getZoom(), 16.3), duration: 900 });
+    }
+    return !tilted;
+  }
+
+  isTilted() {
+    return this.map.getPitch() > 10;
   }
 
   setTraffic(on: boolean) {

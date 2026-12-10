@@ -15,6 +15,7 @@ const GLYPHS = import.meta.env.VITE_GLYPHS || 'https://tiles.openfreemap.org/fon
 const FONT = ['Noto Sans Regular'];
 const FONT_BOLD = ['Noto Sans Bold'];
 const FONT_ITALIC = ['Noto Sans Italic'];
+export const BUILDINGS_3D_MINZOOM = 15;
 
 interface Palette {
   land: string;
@@ -27,6 +28,8 @@ interface Palette {
   waterLine: string;
   building: string;
   buildingLine: string;
+  /** 3D building colors: short → tall */
+  extrude: [string, string, string];
   boundary: string;
   rail: string;
   path: string;
@@ -60,6 +63,7 @@ const PALETTES: Record<Theme, Palette> = {
     waterLine: '#1a3d5e',
     building: '#283044',
     buildingLine: '#323b52',
+    extrude: ['#2a3347', '#343f58', '#43506e'],
     boundary: '#55607a',
     rail: '#3a4357',
     path: '#3b4559',
@@ -91,6 +95,7 @@ const PALETTES: Record<Theme, Palette> = {
     waterLine: '#8dc2ea',
     building: '#e5dfd2',
     buildingLine: '#d5cdbd',
+    extrude: ['#e8e2d6', '#ddd6c8', '#cfc8ba'],
     boundary: '#a99fb8',
     rail: '#c9c3b6',
     path: '#d8d1c2',
@@ -314,6 +319,35 @@ export function buildStyle(theme: Theme): StyleSpecification {
     ...roadLayers('road'),
     ...roadLayers('bridge'),
 
+    /* ---------------------------- 3D buildings ---------------------------- */
+    // Heights come from OpenStreetMap (height / building:levels); buildings with
+    // no data get a default ~5 m. Works anywhere the tiles cover (whole planet).
+    {
+      id: 'building-3d',
+      type: 'fill-extrusion',
+      source: 'omt',
+      'source-layer': 'building',
+      minzoom: BUILDINGS_3D_MINZOOM,
+      filter: ['!=', ['get', 'hide_3d'], true],
+      paint: {
+        'fill-extrusion-color': [
+          'interpolate', ['linear'], ['coalesce', ['get', 'render_height'], 5],
+          0, c.extrude[0],
+          40, c.extrude[1],
+          150, c.extrude[2],
+        ],
+        // Buildings "grow" out of the ground as you zoom in.
+        'fill-extrusion-height': [
+          'interpolate', ['linear'], ['zoom'],
+          BUILDINGS_3D_MINZOOM, 0,
+          BUILDINGS_3D_MINZOOM + 1, ['coalesce', ['get', 'render_height'], 5],
+        ],
+        'fill-extrusion-base': ['coalesce', ['get', 'render_min_height'], 0],
+        'fill-extrusion-opacity': theme === 'night' ? 0.92 : 0.85,
+        'fill-extrusion-vertical-gradient': true,
+      },
+    },
+
     /* ---------------------------- labels ---------------------------- */
     {
       id: 'water-name',
@@ -445,6 +479,10 @@ export function buildStyle(theme: Theme): StyleSpecification {
     version: 8,
     name: `roam-${theme}`,
     glyphs: GLYPHS,
+    light:
+      theme === 'night'
+        ? { anchor: 'viewport', color: '#b9d4ff', intensity: 0.45, position: [1.2, 200, 35] }
+        : { anchor: 'viewport', color: '#ffffff', intensity: 0.35, position: [1.2, 200, 35] },
     sources: { omt: { type: 'vector', url: TILES } },
     layers,
   };
