@@ -39,6 +39,7 @@ from shapely.geometry.polygon import orient
 from shapely.geometry import LineString, MultiLineString, Polygon, mapping, shape
 
 OVERTURE_RELEASE = '2026-11-18.0'
+GLUE_GAP_M = 0.75  # footprints closer than this are pieces of one building
 LIDAR_BASE = 'https://usgs-lidar-public.s3.amazonaws.com/'
 TO_3857 = pyproj.Transformer.from_crs(4326, 3857, always_xy=True)
 TO_4326 = pyproj.Transformer.from_crs(3857, 4326, always_xy=True)
@@ -391,6 +392,92 @@ def model_building(poly, pts, ground, prior_h, is_house_sized):
 
 
 # --------------------------------------------------------------------------------------
+# 3b. One building, many pieces: glue split footprints, cut L/T shapes into wings
+# --------------------------------------------------------------------------------------
+
+def group_footprints(polys: list, gap_m: float) -> list[list[int]]:
+    """Footprints closer than gap_m are parts of one building (house + wing + porch mapped separately)."""
+    tree = shapely.STRtree(polys)
+    a, b = tree.query(polys, predicate='dwithin', distance=gap_m / SC)
+    par = list(range(len(polys)))
+
+    def find(x):
+        while par[x] != x:
+            par[x] = par[par[x]]
+            x = par[x]
+        return x
+
+    for x, y in zip(a, b):
+        if x < y:
+            par[find(x)] = find(y)
+    groups: dict[int, list[int]] = {}
+    for i in range(len(polys)):
+        groups.setdefault(find(i), []).append(i)
+    return sorted(groups.values(), key=lambda g: g[0])
+
+
+def glue(parts: list, gap_m: float):
+    """Union of a group's footprints with the slivers between them closed. Returns a Polygon or None."""
+    r = gap_m / SC / 2 + 0.05
+    u = shapely.union_all(parts).buffer(r, join_style='mitre').buffer(-r, join_style='mitre')
+    u = shapely.make_valid(u)
+    if u.geom_type != 'Polygon':
+        polys_ = [g for g in shapely.get_parts(u) if g.geom_type == 'Polygon']
+        if not polys_:
+            return None
+        u = max(polys_, key=lambda g: g.area)
+    return shapely.simplify(u, 0.25 / SC)
+
+
+def rect_score(p) -> float:
+    r = p.minimum_rotated_rectangle
+    return p.area / r.area if r.area > 0 else 1.0
+
+
+def decompose(poly, depth: int = 0) -> list:
+    """Cut a footprint into nearly-rectangular wings, each of which gets its own roof.
+
+    Tries a cut from every reflex corner along each of its two walls and keeps the one that makes the
+    pieces most rectangular. L-shapes need one cut, T/U-shapes two.
+    """
+    area_m2 = poly.area * SC * SC
+    score0 = rect_score(poly)
+    if depth >= 4 or area_m2 < 45 or score0 >= 0.9 or poly.interiors:
+        return [poly]
+    poly = orient(poly, 1.0)
+    pts = np.array(poly.exterior.coords)[:-1]
+    n = len(pts)
+    if n > 60:
+        return [poly]
+    L = math.sqrt(poly.area) * 4
+    best, best_score = None, score0 + 0.04
+    for i in range(n):
+        p0, p1, p2 = pts[i - 1], pts[i], pts[(i + 1) % n]
+        e1, e2 = p1 - p0, p2 - p1
+        if e1[0] * e2[1] - e1[1] * e2[0] >= 0:  # convex corner (CCW ring)
+            continue
+        for d in (e1, -e2):
+            d = d / (np.linalg.norm(d) or 1)
+            ray = LineString([p1 + d * 1e-3, p1 + d * L])
+            hit = ray.intersection(poly.boundary)
+            if hit.is_empty:
+                continue
+            q = min(shapely.get_parts(hit), key=lambda g: shapely.Point(p1).distance(g))
+            q = np.array(q.coords[0]) if q.geom_type == 'Point' else np.array(q.coords[0])
+            cut = LineString([p1 - d * 1e-3, q + d * 1e-3])
+            pieces = [g for g in shapely.get_parts(shapely.polygonize(shapely.get_parts(shapely.union_all([poly.boundary, cut]))))
+                      if poly.contains(g.representative_point())]
+            if len(pieces) != 2 or min(g.area for g in pieces) * SC * SC < 10:
+                continue
+            sc_ = sum(rect_score(g) * g.area for g in pieces) / poly.area
+            if sc_ > best_score:
+                best, best_score = pieces, sc_
+    if best is None:
+        return [poly]
+    return [q for g in best for q in decompose(g, depth + 1)]
+
+
+# --------------------------------------------------------------------------------------
 # 4. Mesh: split the footprint along roof creases, triangulate, set z from the roof model
 # --------------------------------------------------------------------------------------
 
@@ -488,17 +575,20 @@ def mesh_building(poly: Polygon, m):
 def write_bin(path, origin, items):
     """
     Little-endian layout:
-      'RMB1' | u32 count | f64 originX | f64 originY   (EPSG:3857 metres)
+      'RMB2' | u32 count | f64 originX | f64 originY   (EPSG:3857 metres)
       per building:
         u8 kind | u8 flags | u16 nVerts | u16 nTris | u16 nRings | u16 ringLen[nRings]
         i32 anchorX_dm | i32 anchorY_dm
         nVerts x (i16 dx_dm, i16 dy_dm, u16 z_dm)
-        ring indices u16[sum ringLen] | tri indices u16[3 * nTris]
+        ring indices u16[sum ringLen] | ring edge flags u8[sum ringLen] | tri indices u16[3 * nTris]
+      A building can have several rings: one per wing (plus holes). Edge flag bit 0 = the wall from this ring
+      vertex to the next is inside the building (where two wings meet): drawn, but without outlines.
+      RMB1 is the same without the edge flags.
     """
     with open(path, 'wb') as f:
-        f.write(b'RMB1')
+        f.write(b'RMB2')
         f.write(struct.pack('<Idd', len(items), *origin))
-        for kind, flags, xy, z, rings, tris in items:
+        for kind, flags, xy, z, rings, tris, rflags in items:
             anchor = np.round(xy.mean(axis=0) * 10).astype(np.int64)
             d = np.round(xy * 10).astype(np.int64) - anchor
             f.write(struct.pack('<BBHHH', kind, flags, len(xy), len(tris), len(rings)))
@@ -509,6 +599,7 @@ def write_bin(path, origin, items):
             v[:, 2] = np.clip(np.round(z * 10), 0, 65535)
             f.write(v.tobytes())
             f.write(np.array([i for r in rings for i in r], '<u2').tobytes())
+            f.write(np.array([x for r in rflags for x in r], 'u1').tobytes())
             f.write(np.array(tris, '<u2').reshape(-1).tobytes())
 
 
@@ -559,41 +650,83 @@ def main():
         return float(np.median(cells)) if len(cells) else None
 
     origin = tuple(np.round(np.array(town3857.centroid.coords[0])))
-    items, srcs, kinds, kept = [], {}, {}, []
-    t0 = time.time()
-    for i, (f, poly) in enumerate(zip(fps, polys)):
-        pts = None
-        if starts[i + 1] > starts[i]:
-            sl = slice(starts[i], starts[i + 1])
-            pts = np.column_stack([X[sl], Y[sl], Z[sl]])
-        area_m2 = poly.area * math.cos(math.radians(lat)) ** 2
-        house = area_m2 < 400 and f.get('class') not in ('commercial', 'industrial', 'retail', 'warehouse')
-        m = model_building(poly, pts, ground_for(poly), f.get('height'), house)
-        local = shapely.affinity.translate(poly, -origin[0], -origin[1])
-        m['center'] = m['center'] - np.array(origin)
-        try:
-            res = mesh_building(local, m)
-        except Exception:
-            res = None
-        if res is None:
+    groups = group_footprints(polys, GLUE_GAP_M)
+    log(f'{len(groups)} buildings after gluing parts closer than {GLUE_GAP_M} m '
+        f'({sum(len(g) for g in groups if len(g) > 1)} footprints were pieces of another)')
+    items, srcs, kinds, outlines = [], {}, {}, []
+    wings_total, t0 = 0, time.time()
+    for gi, g in enumerate(groups):
+        whole = polys[g[0]] if len(g) == 1 else glue([polys[i] for i in g], GLUE_GAP_M)
+        if whole is None or whole.is_empty:
             continue
-        xy, z, rings, tris = res
-        if len(xy) > 4000 or not tris:
+        pts = [np.column_stack([X[starts[i]:starts[i + 1]], Y[starts[i]:starts[i + 1]], Z[starts[i]:starts[i + 1]]])
+               for i in g if starts[i + 1] > starts[i]]
+        pts = np.concatenate(pts) if pts else None
+        area_m2 = whole.area * SC * SC
+        house = area_m2 < 400 and not any(fps[i].get('class') in ('commercial', 'industrial', 'retail', 'warehouse') for i in g)
+        prior = max((fps[i]['height'] for i in g if fps[i].get('height')), default=None)
+        ground = ground_for(whole)
+        wings = decompose(whole) if area_m2 < 6000 else [whole]
+
+        # Fit every wing to its own LiDAR points; wings with too few points borrow the tallest sibling's height.
+        models = []
+        for w in wings:
+            wp = pts[shapely.contains_xy(w, pts[:, 0], pts[:, 1])] if pts is not None else None
+            models.append(model_building(w, wp, ground, prior, house))
+        lidar_tops = [m['ridge'] for m in models if m['src'] == 'lidar']
+        if lidar_tops and len(models) > 1:
+            for k, (w, m) in enumerate(zip(wings, models)):
+                if m['src'] != 'lidar':
+                    models[k] = model_building(w, None, None, max(lidar_tops), house)
+                    models[k]['src'] = 'lidar'
+
+        # Mesh each wing; walls where wings meet are flagged so the renderer skips their outlines.
+        local_whole = shapely.affinity.translate(whole, -origin[0], -origin[1])
+        outline = local_whole.boundary
+        xy_all, z_all, rings_all, rflags_all, tris_all = [], [], [], [], []
+        nv = 0
+        for w, m in zip(wings, models):
+            local = shapely.affinity.translate(w, -origin[0], -origin[1])
+            m = dict(m, center=m['center'] - np.array(origin))
+            try:
+                res = mesh_building(local, m)
+            except Exception:
+                res = None
+            if res is None or not res[3]:
+                continue
+            xy, z, rings, tris = res
+            xy_all.append(xy)
+            z_all.append(z)
+            for r in rings:
+                rr = [i + nv for i in r]
+                rings_all.append(rr)
+                fl = []
+                for j in range(len(r)):
+                    mid = (xy[r[j]] + xy[r[(j + 1) % len(r)]]) / 2
+                    fl.append(1 if outline.distance(shapely.Point(mid)) > 0.15 / SC else 0)
+                rflags_all.append(fl)
+            tris_all += [[i + nv for i in t] for t in tris]
+            nv += len(xy)
+        if not xy_all or nv > 4000:
             continue
-        flags = (1 if house else 0) | (2 if m['src'] == 'lidar' else 0)
-        items.append((m['kind'], flags, xy, z, rings, tris))
-        kept.append(i)
-        srcs[m['src']] = srcs.get(m['src'], 0) + 1
-        kinds[m['kind']] = kinds.get(m['kind'], 0) + 1
-        if (i + 1) % 5000 == 0:
-            log(f'  modelled {i + 1}/{len(fps)} ({time.time() - t0:.0f}s)')
+        main_kind = models[int(np.argmax([w.area for w in wings]))]['kind']
+        src = 'lidar' if any(m['src'] == 'lidar' for m in models) else models[0]['src']
+        flags = (1 if house else 0) | (2 if src == 'lidar' else 0)
+        items.append((main_kind, flags, np.concatenate(xy_all), np.concatenate(z_all), rings_all, tris_all, rflags_all))
+        outlines.append(whole)
+        wings_total += len(wings)
+        srcs[src] = srcs.get(src, 0) + 1
+        kinds[main_kind] = kinds.get(main_kind, 0) + 1
+        if (gi + 1) % 5000 == 0:
+            log(f'  modelled {gi + 1}/{len(groups)} ({time.time() - t0:.0f}s)')
+    log(f'  {len(items)} buildings, {wings_total} wings')
 
     out_bin = os.path.join(a.out, f'{slug}.bin')
     write_bin(out_bin, origin, items)
 
     # Street addresses, aligned with the buildings as written (index i in the .bin = entry i here).
     addrs = fetch_addresses(area, os.path.join(work, 'addresses.json'))
-    labels, postcodes = assign_addresses([polys[i] for i in kept], addrs)
+    labels, postcodes = assign_addresses(outlines, addrs)
     pcs = sorted({p for p in postcodes if p})
     json.dump({'labels': labels, 'postcodes': pcs, 'pc': [pcs.index(p) if p else -1 for p in postcodes]},
               open(os.path.join(a.out, f'{slug}.addr.json'), 'w'), separators=(',', ':'), ensure_ascii=False)

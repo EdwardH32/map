@@ -204,7 +204,7 @@ async function loadTown() {
   const ring = entry.town.coordinates[0];
   for (let i = 0; i < I.count; i++) {
     let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-    for (let k = I.ringOff[i]; k < I.ringOff[i + 1]; k++) {
+    for (let k = I.ringStart[I.ringOff[i]]; k < I.ringStart[I.ringOff[i + 1]]; k++) {
       const x = I.ring[k * 2] + ox, y = I.ring[k * 2 + 1] + oy;
       if (x < x0) x0 = x;
       if (x > x1) x1 = x;
@@ -223,6 +223,19 @@ async function loadTown() {
     if (pointInLonLatRing(lng, lat, ring)) pool.push(i);
   }
   inTown = Uint32Array.from(pool);
+  // Ratings are keyed by building index, which changes whenever the model is rebuilt: re-attach each one to
+  // whatever building now stands at its saved location.
+  let moved = 0;
+  for (const e of log) {
+    if (e.idx < 0) continue;
+    const [mx, my] = fromLngLat(e.lng, e.lat);
+    const j = buildingAt(mx, my);
+    if (j >= 0 && j !== e.idx) {
+      e.idx = j;
+      moved++;
+    }
+  }
+  if (moved) saveLog();
   loading.remove();
   if (map.isStyleLoaded()) install();
   else map.once('idle', install);
@@ -255,7 +268,12 @@ function buildingAt(x: number, y: number): number {
   const I = town.info;
   const [ox, oy] = entry.origin3857;
   for (const i of cellsNear(x, y, 1)) {
-    if (pointInRing(x - ox, y - oy, I.ring, I.ringOff[i], I.ringOff[i + 1])) return i;
+    // even-odd over every ring of the building: inside one wing = inside; inside a hole = outside
+    let inside = false;
+    for (let r = I.ringOff[i]; r < I.ringOff[i + 1]; r++) {
+      if (pointInRing(x - ox, y - oy, I.ring, I.ringStart[r], I.ringStart[r + 1])) inside = !inside;
+    }
+    if (inside) return i;
   }
   return -1;
 }
@@ -266,10 +284,24 @@ function targetFeature(i: number): Feature | null {
   if (!town || !entry || i < 0) return null;
   const I = town.info;
   const [ox, oy] = entry.origin3857;
-  const coords: [number, number][] = [];
-  for (let k = I.ringOff[i]; k < I.ringOff[i + 1]; k++) coords.push(toLngLat(I.ring[k * 2] + ox, I.ring[k * 2 + 1] + oy));
-  if (coords.length) coords.push(coords[0]);
-  return { type: 'Feature', properties: {}, geometry: { type: 'LineString', coordinates: coords } };
+  // The building's outline: every wall edge except the ones where two of its wings meet.
+  const lines: [number, number][][] = [];
+  for (let r = I.ringOff[i]; r < I.ringOff[i + 1]; r++) {
+    const a = I.ringStart[r], b = I.ringStart[r + 1];
+    let run: [number, number][] = [];
+    for (let k = a; k < b; k++) {
+      const nx = k + 1 < b ? k + 1 : a;
+      if (I.inner[k]) {
+        if (run.length > 1) lines.push(run);
+        run = [];
+        continue;
+      }
+      if (!run.length) run.push(toLngLat(I.ring[k * 2] + ox, I.ring[k * 2 + 1] + oy));
+      run.push(toLngLat(I.ring[nx * 2] + ox, I.ring[nx * 2 + 1] + oy));
+    }
+    if (run.length > 1) lines.push(run);
+  }
+  return { type: 'Feature', properties: {}, geometry: { type: 'MultiLineString', coordinates: lines } };
 }
 
 function describe(i: number) {

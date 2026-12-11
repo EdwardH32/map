@@ -131,16 +131,20 @@ export interface BuildingInfo {
   kind: Uint8Array;
   /** bit 0: house-sized, bit 1: height measured from LiDAR */
   flags: Uint8Array;
-  /** outer footprint ring of building i: ring[ringOff[i]*2 .. ringOff[i+1]*2) as x,y pairs */
+  /** rings of building i (one per wing, plus holes): ringOff[i] .. ringOff[i+1] index into ringStart */
   ringOff: Uint32Array;
+  /** points of ring r: ring[ringStart[r]*2 .. ringStart[r+1]*2) as x,y pairs */
+  ringStart: Uint32Array;
   ring: Float32Array;
+  /** per ring point: 1 if the wall from this point to the next is inside the building (where wings meet) */
+  inner: Uint8Array;
 }
 
 function parse(buf: ArrayBuffer): { chunks: Map<string, Builder>; info: BuildingInfo } {
   const dv = new DataView(buf);
-  if (String.fromCharCode(dv.getUint8(0), dv.getUint8(1), dv.getUint8(2), dv.getUint8(3)) !== 'RMB1') {
-    throw new Error('Not a town model file');
-  }
+  const magic = String.fromCharCode(dv.getUint8(0), dv.getUint8(1), dv.getUint8(2), dv.getUint8(3));
+  if (magic !== 'RMB1' && magic !== 'RMB2') throw new Error('Not a town model file');
+  const hasEdgeFlags = magic === 'RMB2';
   const count = dv.getUint32(4, true);
   // true metres per web-mercator metre at the model's latitude (for window spacing)
   const sc = Math.cos(2 * Math.atan(Math.exp(dv.getFloat64(16, true) / 6378137)) - Math.PI / 2);
@@ -160,9 +164,14 @@ function parse(buf: ArrayBuffer): { chunks: Map<string, Builder>; info: Building
     kind: new Uint8Array(count),
     flags: new Uint8Array(count),
     ringOff: new Uint32Array(count + 1),
+    ringStart: new Uint32Array(0),
     ring: new Float32Array(0),
+    inner: new Uint8Array(0),
   };
   const ringXY: number[] = [];
+  const ringStarts: number[] = [0];
+  const innerFlags: number[] = [];
+  let ringCount = 0;
 
   for (let b = 0; b < count; b++) {
     const kind = dv.getUint8(o);
@@ -188,6 +197,8 @@ function parse(buf: ArrayBuffer): { chunks: Map<string, Builder>; info: Building
       for (let i = 0; i < len; i++, o += 2) r.push(dv.getUint16(o, true));
       rings.push(r);
     }
+    const inner: number[][] = rings.map((r) => r.map(() => 0));
+    if (hasEdgeFlags) for (const f of inner) for (let i = 0; i < f.length; i++, o++) f[i] = dv.getUint8(o) & 1;
     const tris: number[] = [];
     for (let i = 0; i < nT * 3; i++, o += 2) tris.push(dv.getUint16(o, true));
 
@@ -204,24 +215,38 @@ function parse(buf: ArrayBuffer): { chunks: Map<string, Builder>; info: Building
     let top = 0;
     for (let i = 0; i < nV; i++) top = Math.max(top, vz[i]);
     info.height[b] = top;
-    const outer = rings[0] ?? [];
-    let sx = 0, sy = 0, a2 = 0;
-    for (let i = 0; i < outer.length; i++) {
-      const p = outer[i], q = outer[(i + 1) % outer.length];
-      sx += vx[p]; sy += vy[p];
-      a2 += vx[p] * vy[q] - vx[q] * vy[p];
-      ringXY.push(vx[p], vy[p]);
-    }
-    info.cx[b] = outer.length ? sx / outer.length : ax / 10;
-    info.cy[b] = outer.length ? sy / outer.length : ay / 10;
-    info.area[b] = Math.abs(a2) / 2;
-    info.ringOff[b + 1] = info.ringOff[b] + outer.length;
+    // Area-weighted centroid over all wings (signed areas: holes subtract).
+    let cxA = 0, cyA = 0, aSum = 0;
+    rings.forEach((r, ri) => {
+      let a2 = 0, sx = 0, sy = 0;
+      for (let i = 0; i < r.length; i++) {
+        const p = r[i], q = r[(i + 1) % r.length];
+        const cr = vx[p] * vy[q] - vx[q] * vy[p];
+        a2 += cr;
+        sx += (vx[p] + vx[q]) * cr;
+        sy += (vy[p] + vy[q]) * cr;
+        ringXY.push(vx[p], vy[p]);
+        innerFlags.push(inner[ri][i]);
+      }
+      if (Math.abs(a2) > 1e-9) {
+        cxA += sx / 3;
+        cyA += sy / 3;
+        aSum += a2;
+      }
+      ringCount++;
+      ringStarts.push(ringXY.length / 2);
+    });
+    info.cx[b] = aSum ? cxA / aSum : ax / 10;
+    info.cy[b] = aSum ? cyA / aSum : ay / 10;
+    info.area[b] = Math.abs(aSum) / 2;
+    info.ringOff[b + 1] = ringCount;
 
     // Walls: one quad per ring edge, from the ground to the roof line.
     const wSeed = (Math.imul(b + 7, 2246822519) >>> 0) / 4294967296;
     const wTag = Math.min(wSeed, 0.999) + ((flags & 1) !== 0 ? 2 : 0);
-    for (const r of rings) {
+    for (const [ri, r] of rings.entries()) {
       const n = r.length;
+      const inn = inner[ri];
       let uAcc = 0;
       for (let i = 0; i < n; i++) {
         const a = r[i];
@@ -243,14 +268,14 @@ function parse(buf: ArrayBuffer): { chunks: Map<string, Builder>; info: Building
           ua, 0, vz[a], wTag, uc, 0, vz[c], wTag, uc, vz[c], vz[c], wTag,
           ua, 0, vz[a], wTag, uc, vz[c], vz[c], wTag, ua, vz[a], vz[a], wTag,
         );
-        // Outline: roof line along the top of every wall.
-        B.edge.push(vx[a], vy[a], vz[a], vx[c], vy[c], vz[c]);
+        // Outline: roof line along the top of every wall (not where two wings of one building meet).
+        if (!inn[i]) B.edge.push(vx[a], vy[a], vz[a], vx[c], vy[c], vz[c]);
         // Outline: vertical corner where the wall turns sharply.
         const prev = r[(i - 1 + n) % n];
         const px = vx[a] - vx[prev];
         const py = vy[a] - vy[prev];
         const cos = (px * dx + py * dy) / ((Math.hypot(px, py) || 1) * len);
-        if (cos < 0.9) B.edge.push(vx[a], vy[a], 0, vx[a], vy[a], vz[a]);
+        if (cos < 0.9 && !inn[i] && !inn[(i - 1 + n) % n]) B.edge.push(vx[a], vy[a], 0, vx[a], vy[a], vz[a]);
       }
     }
 
@@ -302,6 +327,8 @@ function parse(buf: ArrayBuffer): { chunks: Map<string, Builder>; info: Building
     }
   }
   info.ring = Float32Array.from(ringXY);
+  info.ringStart = Uint32Array.from(ringStarts);
+  info.inner = Uint8Array.from(innerFlags);
   return { chunks, info };
 }
 
