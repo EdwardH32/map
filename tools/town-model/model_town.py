@@ -239,14 +239,21 @@ def roof_value(kind, u, v, a, k, hl, hw):
     return a - k * np.maximum(np.abs(v), np.abs(u) - (hl - hw))  # HIP
 
 
-def fit_roof(u, v, z, hl, hw):
-    """Robustly fit flat / gable / hip roofs. Returns (kind, a, k, rms)."""
+TAU = 0.8  # metres: residuals beyond this count as clutter (trees, chimneys, dormers)
+
+
+def fit_roof(u, v, z, hl, hw, flat_pen=1.0):
+    """Robustly fit flat / gable / hip roofs. Returns (kind, a, k, loss).
+
+    Every model is scored with the same truncated squared loss over *all* points, so a model can't win
+    by discarding the awkward points. flat_pen > 1 encodes the prior that houses are rarely flat-roofed.
+    """
     best = None
     for kind in (FLAT, GABLE, GABLE_X, HIP):
         m = np.ones(len(z), bool)
         a, k = float(np.median(z)), 0.0
         r = z - a
-        for _ in range(3):
+        for _ in range(4):
             if m.sum() < 6:
                 break
             if kind == FLAT:
@@ -256,13 +263,13 @@ def fit_roof(u, v, z, hl, hw):
                 A = np.column_stack([np.ones(m.sum()), -t])
                 (a, k), *_ = np.linalg.lstsq(A, z[m], rcond=None)
             r = z - roof_value(kind, u, v, a, k, hl, hw)
-            m = np.abs(r) < max(1.0, 2.5 * np.std(r[m]))
-        rms = float(np.sqrt(np.mean(r[m] ** 2))) if m.sum() else 99.0
-        if kind != FLAT and not (0.18 <= k <= 1.8):  # 10°..60° pitch
+            m = np.abs(r) < max(0.6, 2.0 * np.std(r[m]))
+        if kind != FLAT and not (0.12 <= k <= 1.8):  # ~7°..60° pitch
             continue
-        score = rms * (1.0 if kind == FLAT else 1.15)  # small bias toward simpler roofs
+        loss = float(np.mean(np.minimum(r ** 2, TAU ** 2)))
+        score = loss * (flat_pen if kind == FLAT else 1.0)
         if best is None or score < best[4]:
-            best = (kind, float(a), float(k), rms, score)
+            best = (kind, float(a), float(k), loss, score)
     return best[:4]
 
 
@@ -280,7 +287,7 @@ def model_building(poly, pts, ground, prior_h, is_house_sized):
         sel = z > 2.0
         u, v, z = u[sel], v[sel], z[sel]
         if len(z) >= 8:
-            kind, a, k, rms = fit_roof(u, v, z, hl * sc, hw * sc)
+            kind, a, k, rms = fit_roof(u, v, z, hl * sc, hw * sc, 1.5 if is_house_sized else 1.0)
             top = float(np.percentile(z, 95))
             if kind == FLAT:
                 ridge = eave = float(np.percentile(z, 85))

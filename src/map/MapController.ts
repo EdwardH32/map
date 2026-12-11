@@ -29,6 +29,7 @@ export class MapController {
   private towns = new Map<string, TownModel>();
   private townsLoading = new Set<string>();
   private townCheckQueued = false;
+  private townRetry = new Set<string>();
   private dark: boolean;
   private user: Marker | null = null;
   private dest: Marker | null = null;
@@ -181,7 +182,22 @@ export class MapController {
   private addTownLayer(t: TownModel) {
     const m = this.map;
     const id = this.townLayerId(t);
-    if (!m.isStyleLoaded() || m.getLayer(id)) return;
+    if (m.getLayer(id)) return;
+    // isStyleLoaded() is also false while tiles are still loading: retry once the map settles,
+    // otherwise a model that finishes downloading mid-load never gets drawn.
+    if (!m.isStyleLoaded()) {
+      if (!this.townRetry.has(id)) {
+        this.townRetry.add(id);
+        m.once('idle', () => {
+          this.townRetry.delete(id);
+          if (this.towns.get(t.entry.slug) === t) {
+            this.addTownLayer(t);
+            this.applyBuildings3d();
+          }
+        });
+      }
+      return;
+    }
     t.setTheme(this.dark ? 'night' : 'day');
     // Above roads and generic buildings, below the route line and labels.
     m.addLayer(t.layer(id), m.getLayer('route-alt') ? 'route-alt' : undefined);
@@ -259,7 +275,8 @@ export class MapController {
     if (this.towns.size) {
       const b = m.getBounds();
       for (const t of this.towns.values()) {
-        if (viewOverlapsTown(t.entry, b.getWest(), b.getSouth(), b.getEast(), b.getNorth())) inTown = true;
+        // Only count a town whose layer is actually on the map, so boxes never vanish with nothing to replace them.
+        if (m.getLayer(this.townLayerId(t)) && viewOverlapsTown(t.entry, b.getWest(), b.getSouth(), b.getEast(), b.getNorth())) inTown = true;
       }
     }
     const set = (id: string, on: boolean) => {
