@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#1d2330" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Rubik:wght@400;500;700;800&display=swap" rel="stylesheet" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <title>Roam · Drive &amp; QC</title>
+  </head>
+  <body>
+    <div id="map"></div>
+    <div id="loading">Loading…</div>
+    <div id="help">
+      <div class="title">Drive &amp; QC <a href="/">← back to the app</a></div>
+      <div class="rows">
+        <span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> drive</span>
+        <span><kbd>Shift</kbd> boost</span>
+        <span><kbd>Space</kbd> brake</span>
+        <span><kbd>Q</kbd><kbd>E</kbd> orbit · <kbd>R</kbd> reset</span>
+        <span>scroll / <kbd>-</kbd><kbd>=</kbd> zoom</span>
+        <span><kbd>[</kbd><kbd>]</kbd> tilt · <kbd>C</kbd> top-down</span>
+        <span><kbd>N</kbd> random spot check · <kbd>Esc</kbd> stop</span>
+        <span><kbd>V</kbd> ghost · <kbd>B</kbd> model/boxes · <kbd>T</kbd> day/night</span>
+        <span><kbd>H</kbd> hide help</span>
+      </div>
+    </div>
+    <div id="panel"></div>
+    <div id="speedo"><span id="speed">0</span><small>mph</small><div id="mode"></div></div>
+    <div id="toast"></div>
+    <script type="module" src="/src/drive/main.ts"></script>
+  </body>
+</html>

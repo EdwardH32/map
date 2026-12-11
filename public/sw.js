@@ -1,6 +1,6 @@
 // Minimal service worker: makes the app installable and caches the app shell.
 // Map tiles, routing and search always go to the network.
-const CACHE = 'roam-shell-v1';
+const CACHE = 'roam-shell-v2';
 
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', (e) => {
@@ -33,10 +33,11 @@ self.addEventListener('fetch', (e) => {
       fetch(e.request)
         .then((res) => {
           const copy = res.clone();
-          caches.open(CACHE).then((c) => c.put('/', copy));
+          const app = url.pathname === '/' || url.pathname === '/index.html';
+          caches.open(CACHE).then((c) => c.put(app ? '/' : url.pathname, copy));
           return res;
         })
-        .catch(() => caches.match('/')),
+        .catch(() => caches.match(url.pathname).then((hit) => hit || caches.match('/'))),
     );
   }
 });

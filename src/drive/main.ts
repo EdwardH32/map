@@ -1,0 +1,583 @@
+// Drive mode: WASD a little car around a LiDAR town model and QC-check the buildings.
+import { Map as MLMap, Marker, setWorkerUrl, type GeoJSONSource } from 'maplibre-gl';
+import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
+import 'maplibre-gl/dist/maplibre-gl.css';
+import type { Feature, FeatureCollection } from 'geojson';
+import { MAP_STYLE_DAY, MAP_STYLE_NIGHT } from '../config';
+import { buildStyle } from '../map/style';
+import { loadTownIndex, viewOverlapsTown, type TownIndexEntry } from '../map/townIndex';
+import { loadTownModel, ROOF_NAMES, type TownModel } from '../map/townModels';
+import { CarLayer } from './car';
+import './drive.css';
+
+setWorkerUrl(workerUrl);
+
+/* ----------------------------------- geometry ----------------------------------- */
+
+const R = 6378137;
+const DEG = 180 / Math.PI;
+const toLngLat = (x: number, y: number): [number, number] => [(x / R) * DEG, (2 * Math.atan(Math.exp(y / R)) - Math.PI / 2) * DEG];
+const fromLngLat = (lng: number, lat: number): [number, number] => [(lng / DEG) * R, R * Math.log(Math.tan(Math.PI / 4 + lat / DEG / 2))];
+const wrapPi = (a: number) => Math.atan2(Math.sin(a), Math.cos(a));
+
+function pointInRing(px: number, py: number, ring: Float32Array, a: number, b: number) {
+  let c = false;
+  for (let i = a, j = b - 1; i < b; j = i++) {
+    const xi = ring[i * 2], yi = ring[i * 2 + 1], xj = ring[j * 2], yj = ring[j * 2 + 1];
+    if (yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi) + xi) c = !c;
+  }
+  return c;
+}
+
+function pointInLonLatRing(px: number, py: number, ring: number[][]) {
+  let c = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const [xi, yi] = ring[i];
+    const [xj, yj] = ring[j];
+    if (yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi) + xi) c = !c;
+  }
+  return c;
+}
+
+/* ------------------------------------ state ------------------------------------- */
+
+type Verdict = 'good' | 'roof' | 'height' | 'footprint' | 'other' | 'missing';
+const VERDICT_LABEL: Record<Verdict, string> = {
+  good: 'Good',
+  roof: 'Roof shape wrong',
+  height: 'Height wrong',
+  footprint: 'Footprint wrong / ghost',
+  other: 'Other problem',
+  missing: 'Missing building',
+};
+interface QCEntry {
+  t: string;
+  town: string;
+  idx: number;
+  lng: number;
+  lat: number;
+  kind: string;
+  height: number;
+  lidar: boolean;
+  verdict: Verdict;
+  sample: 'random' | 'driveby';
+}
+
+const LS_POS = 'drive-pos';
+const LS_LOG = 'qc-log';
+const saved = JSON.parse(localStorage.getItem(LS_POS) || 'null') as { x: number; y: number; h: number } | null;
+const START = fromLngLat(-73.2562, 41.1417); // downtown Fairfield, Post Rd
+
+const car = new CarLayer();
+const st = {
+  x: saved?.x ?? START[0],
+  y: saved?.y ?? START[1],
+  heading: saved?.h ?? 1.2,
+  speed: 0,
+  camBearing: saved?.h ?? 1.2,
+  orbit: 0,
+  zoom: 19.2,
+  pitch: 62,
+  topDown: false,
+  ghost: false,
+  showModel: true,
+  dark: (JSON.parse(localStorage.getItem('settings') || '{}') as { dark?: boolean }).dark ?? true,
+};
+const keys = new Set<string>();
+let log: QCEntry[] = JSON.parse(localStorage.getItem(LS_LOG) || '[]');
+let town: TownModel | null = null;
+let entry: TownIndexEntry | null = null;
+let spot = -1; // building index under random spot-check, -1 = free driving
+let target = -1; // building currently highlighted
+let inTown: Uint32Array = new Uint32Array(0); // building indices inside the town boundary (spot-check pool)
+const grid = new Map<number, number[]>(); // 40 m cells → building indices (for collisions + targeting)
+const CELL = 40;
+const cellKey = (cx: number, cy: number) => (cx + 4096) * 8192 + (cy + 4096);
+
+/* ------------------------------------- map -------------------------------------- */
+
+const styleFor = (dark: boolean) => (dark ? MAP_STYLE_NIGHT || buildStyle('night') : MAP_STYLE_DAY || buildStyle('day'));
+const map = new MLMap({
+  container: 'map',
+  style: styleFor(st.dark),
+  center: toLngLat(st.x, st.y),
+  zoom: st.zoom,
+  pitch: st.pitch,
+  maxPitch: 75,
+  interactive: false,
+  attributionControl: { compact: true },
+});
+(window as unknown as { __map: MLMap }).__map = map;
+
+const pinEl = document.createElement('div');
+pinEl.className = 'qc-pin';
+pinEl.innerHTML = '<div class="qc-pin-label"></div><div class="qc-pin-stem"></div>';
+const pin = new Marker({ element: pinEl, anchor: 'bottom' });
+
+function install() {
+  if (!map.getSource('qc-target')) {
+    map.addSource('qc-target', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
+    map.addSource('qc-marks', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
+  }
+  if (town && !map.getLayer('town')) map.addLayer(town.layer('town'));
+  if (!map.getLayer('car')) map.addLayer(car.layer('car'));
+  if (!map.getLayer('qc-target-line')) {
+    map.addLayer({
+      id: 'qc-target-line',
+      type: 'line',
+      source: 'qc-target',
+      paint: { 'line-color': '#ff3df2', 'line-width': 4, 'line-blur': 0.5 },
+    });
+    map.addLayer({
+      id: 'qc-marks',
+      type: 'circle',
+      source: 'qc-marks',
+      paint: {
+        'circle-radius': 5,
+        'circle-color': ['match', ['get', 'verdict'], 'good', '#3ddc84', '#ff4d4d'],
+        'circle-stroke-color': '#0b0e15',
+        'circle-stroke-width': 1.5,
+      },
+    });
+  }
+  town?.setTheme(st.dark ? 'night' : 'day');
+  applyVisibility();
+  refreshMarks();
+  setTarget(target, true);
+}
+map.on('style.load', install);
+
+function applyVisibility() {
+  if (!map.isStyleLoaded()) return;
+  const b = map.getBounds();
+  const overTown = !!entry && viewOverlapsTown(entry, b.getWest(), b.getSouth(), b.getEast(), b.getNorth());
+  const set = (id: string, on: boolean) => {
+    if (map.getLayer(id) && map.getLayoutProperty(id, 'visibility') !== (on ? 'visible' : 'none')) {
+      map.setLayoutProperty(id, 'visibility', on ? 'visible' : 'none');
+    }
+  };
+  const model = st.showModel && !!town;
+  set('town', model);
+  set('building-3d', !(model && overTown));
+  set('building-roof', !(model && overTown));
+}
+
+/* ----------------------------------- town data ---------------------------------- */
+
+async function loadTown() {
+  const idx = await loadTownIndex();
+  entry = idx[0] ?? null;
+  if (!entry) {
+    loading.textContent = 'No town models found in /models/index.json';
+    return;
+  }
+  loading.textContent = `Loading ${entry.name} (${entry.buildings.toLocaleString()} buildings)…`;
+  town = await loadTownModel(entry, st.dark ? 'night' : 'day');
+  const I = town.info;
+  const [ox, oy] = entry.origin3857;
+  const pool: number[] = [];
+  const ring = entry.town.coordinates[0];
+  for (let i = 0; i < I.count; i++) {
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (let k = I.ringOff[i]; k < I.ringOff[i + 1]; k++) {
+      const x = I.ring[k * 2] + ox, y = I.ring[k * 2 + 1] + oy;
+      if (x < x0) x0 = x;
+      if (x > x1) x1 = x;
+      if (y < y0) y0 = y;
+      if (y > y1) y1 = y;
+    }
+    for (let cx = Math.floor(x0 / CELL); cx <= Math.floor(x1 / CELL); cx++) {
+      for (let cy = Math.floor(y0 / CELL); cy <= Math.floor(y1 / CELL); cy++) {
+        const k = cellKey(cx - Math.floor(ox / CELL), cy - Math.floor(oy / CELL));
+        let list = grid.get(k);
+        if (!list) grid.set(k, (list = []));
+        list.push(i);
+      }
+    }
+    const [lng, lat] = toLngLat(I.cx[i] + ox, I.cy[i] + oy);
+    if (pointInLonLatRing(lng, lat, ring)) pool.push(i);
+  }
+  inTown = Uint32Array.from(pool);
+  loading.remove();
+  if (map.isStyleLoaded()) install();
+  else map.once('idle', install);
+  toast(`${entry.name}: ${I.count.toLocaleString()} buildings loaded. Press N for a random spot check.`);
+}
+
+function cellsNear(x: number, y: number, radius: number): number[] {
+  if (!entry) return [];
+  const [ox, oy] = entry.origin3857;
+  const out: number[] = [];
+  const seen = new Set<number>();
+  const r = Math.ceil(radius / CELL);
+  const bx = Math.floor(x / CELL) - Math.floor(ox / CELL);
+  const by = Math.floor(y / CELL) - Math.floor(oy / CELL);
+  for (let cx = bx - r; cx <= bx + r; cx++) {
+    for (let cy = by - r; cy <= by + r; cy++) {
+      for (const i of grid.get(cellKey(cx, cy)) ?? []) {
+        if (!seen.has(i)) {
+          seen.add(i);
+          out.push(i);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+function buildingAt(x: number, y: number): number {
+  if (!town || !entry) return -1;
+  const I = town.info;
+  const [ox, oy] = entry.origin3857;
+  for (const i of cellsNear(x, y, 1)) {
+    if (pointInRing(x - ox, y - oy, I.ring, I.ringOff[i], I.ringOff[i + 1])) return i;
+  }
+  return -1;
+}
+
+/* ---------------------------------- targeting ----------------------------------- */
+
+function targetFeature(i: number): Feature | null {
+  if (!town || !entry || i < 0) return null;
+  const I = town.info;
+  const [ox, oy] = entry.origin3857;
+  const coords: [number, number][] = [];
+  for (let k = I.ringOff[i]; k < I.ringOff[i + 1]; k++) coords.push(toLngLat(I.ring[k * 2] + ox, I.ring[k * 2 + 1] + oy));
+  if (coords.length) coords.push(coords[0]);
+  return { type: 'Feature', properties: {}, geometry: { type: 'LineString', coordinates: coords } };
+}
+
+function describe(i: number) {
+  if (!town) return '';
+  const I = town.info;
+  const lidar = (I.flags[i] & 2) !== 0;
+  return `${ROOF_NAMES[I.kind[i]] ?? '?'} · ${I.height[i].toFixed(1)} m · ${lidar ? 'LiDAR' : 'guessed'}`;
+}
+
+function setTarget(i: number, force = false) {
+  if (i === target && !force) return;
+  target = i;
+  const src = map.getSource('qc-target') as GeoJSONSource | undefined;
+  const f = targetFeature(i);
+  src?.setData({ type: 'FeatureCollection', features: f ? [f] : [] });
+  if (f && town && entry) {
+    const [ox, oy] = entry.origin3857;
+    pin.setLngLat(toLngLat(town.info.cx[i] + ox, town.info.cy[i] + oy)).addTo(map);
+    (pinEl.firstChild as HTMLElement).textContent = describe(i);
+    pinEl.classList.toggle('spot', i === spot);
+  } else {
+    pin.remove();
+  }
+  renderPanel();
+}
+
+/** The building the driver is looking at: closest one ahead, within 70 m. */
+function pickTarget() {
+  if (spot >= 0) return setTarget(spot);
+  if (!town || !entry) return;
+  const I = town.info;
+  const [ox, oy] = entry.origin3857;
+  const k = 1 / Math.cos(Math.atan(Math.sinh(st.y / R)));
+  const fx = Math.sin(st.heading + st.orbit), fy = Math.cos(st.heading + st.orbit);
+  let best = -1, bestScore = Infinity;
+  for (const i of cellsNear(st.x, st.y, 70 * k)) {
+    const dx = (I.cx[i] + ox - st.x) / k, dy = (I.cy[i] + oy - st.y) / k;
+    const d = Math.hypot(dx, dy);
+    if (d > 70) continue;
+    const ahead = d > 0 ? (dx * fx + dy * fy) / d : 1;
+    if (ahead < 0.35) continue;
+    const score = d * (2 - ahead);
+    if (score < bestScore) {
+      bestScore = score;
+      best = i;
+    }
+  }
+  setTarget(best);
+}
+
+/* ---------------------------------- QC actions ---------------------------------- */
+
+function saveLog() {
+  localStorage.setItem(LS_LOG, JSON.stringify(log));
+  refreshMarks();
+  renderPanel();
+}
+
+function refreshMarks() {
+  const src = map.getSource('qc-marks') as GeoJSONSource | undefined;
+  if (!src) return;
+  const fc: FeatureCollection = {
+    type: 'FeatureCollection',
+    features: log.map((e) => ({ type: 'Feature', properties: { verdict: e.verdict }, geometry: { type: 'Point', coordinates: [e.lng, e.lat] } })),
+  };
+  src.setData(fc);
+}
+
+function rate(verdict: Verdict) {
+  if (!town || !entry) return;
+  const [ox, oy] = entry.origin3857;
+  if (verdict === 'missing') {
+    const [lng, lat] = toLngLat(st.x, st.y);
+    log.push({ t: new Date().toISOString(), town: entry.slug, idx: -1, lng, lat, kind: '', height: 0, lidar: false, verdict, sample: 'driveby' });
+    saveLog();
+    toast('Logged a missing building at the car');
+    return;
+  }
+  const i = target;
+  if (i < 0) {
+    toast('No building targeted. Drive up to one, or press N for a spot check');
+    return;
+  }
+  const I = town.info;
+  const [lng, lat] = toLngLat(I.cx[i] + ox, I.cy[i] + oy);
+  const sample = i === spot ? 'random' : 'driveby';
+  log = log.filter((e) => !(e.town === entry!.slug && e.idx === i));
+  log.push({
+    t: new Date().toISOString(),
+    town: entry.slug,
+    idx: i,
+    lng: +lng.toFixed(7),
+    lat: +lat.toFixed(7),
+    kind: ROOF_NAMES[I.kind[i]] ?? '?',
+    height: +I.height[i].toFixed(1),
+    lidar: (I.flags[i] & 2) !== 0,
+    verdict,
+    sample,
+  });
+  saveLog();
+  toast(`#${i}: ${VERDICT_LABEL[verdict]}`);
+  if (sample === 'random') spotCheck();
+}
+
+function spotCheck() {
+  if (!town || !entry || !inTown.length) return;
+  const I = town.info;
+  const [ox, oy] = entry.origin3857;
+  const done = new Set(log.filter((e) => e.sample === 'random').map((e) => e.idx));
+  let i = -1;
+  for (let tries = 0; tries < 50; tries++) {
+    i = inTown[Math.floor(Math.random() * inTown.length)];
+    if (!done.has(i)) break;
+  }
+  spot = i;
+  const k = 1 / Math.cos(Math.atan(Math.sinh((I.cy[i] + oy) / R)));
+  const size = Math.sqrt(I.area[i]) / k; // true metres
+  const d = 16 + size * 0.9;
+  const th = Math.random() * Math.PI * 2;
+  st.x = I.cx[i] + ox + Math.sin(th) * d * k;
+  st.y = I.cy[i] + oy + Math.cos(th) * d * k;
+  st.heading = st.camBearing = wrapPi(th + Math.PI);
+  st.speed = 0;
+  st.orbit = 0;
+  setTarget(i, true);
+}
+
+function endSpot() {
+  spot = -1;
+  pinEl.classList.remove('spot');
+  renderPanel();
+}
+
+function undo() {
+  const e = log.pop();
+  if (!e) return;
+  saveLog();
+  toast(`Undid: ${VERDICT_LABEL[e.verdict]}${e.idx >= 0 ? ` on #${e.idx}` : ''}`);
+}
+
+function wilson(k: number, n: number): [number, number] {
+  if (!n) return [0, 0];
+  const z = 1.96, p = k / n, d = 1 + (z * z) / n;
+  const c = (p + (z * z) / (2 * n)) / d;
+  const h = (z * Math.sqrt((p * (1 - p)) / n + (z * z) / (4 * n * n))) / d;
+  return [Math.max(0, c - h), Math.min(1, c + h)];
+}
+
+function summary() {
+  const rand = log.filter((e) => e.sample === 'random');
+  const bad = rand.filter((e) => e.verdict !== 'good');
+  const byVerdict: Record<string, number> = {};
+  for (const e of log) byVerdict[e.verdict] = (byVerdict[e.verdict] ?? 0) + 1;
+  const [lo, hi] = wilson(bad.length, rand.length);
+  return { randomChecked: rand.length, randomBad: bad.length, errorRate: rand.length ? bad.length / rand.length : null, ci95: [lo, hi], byVerdict, total: log.length };
+}
+
+function exportLog() {
+  const blob = new Blob([JSON.stringify({ exported: new Date().toISOString(), town: entry?.slug, summary: summary(), entries: log }, null, 2)], {
+    type: 'application/json',
+  });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `${entry?.slug ?? 'town'}-qc-${new Date().toISOString().slice(0, 10)}.json`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  toast(`Exported ${log.length} ratings`);
+}
+
+/* ------------------------------------- HUD -------------------------------------- */
+
+const $ = (id: string) => document.getElementById(id)!;
+const loading = $('loading');
+const speedEl = $('speed');
+const modeEl = $('mode');
+const panel = $('panel');
+const toastEl = $('toast');
+let toastTimer: ReturnType<typeof setTimeout> | undefined;
+function toast(msg: string) {
+  toastEl.textContent = msg;
+  toastEl.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2600);
+}
+
+function renderPanel() {
+  const s = summary();
+  const pct = (v: number) => `${(v * 100).toFixed(1)}%`;
+  const tgt = target >= 0 ? `<div class="tgt"><b>#${target}</b> ${describe(target)}</div>` : '<div class="tgt dim">No building targeted</div>';
+  panel.innerHTML = `
+    <div class="ph">${spot >= 0 ? '<span class="badge">SPOT CHECK</span>' : 'Free drive'}</div>
+    ${tgt}
+    <div class="keys-rate">
+      <span><kbd>G</kbd> good</span><span><kbd>1</kbd> roof</span><span><kbd>2</kbd> height</span>
+      <span><kbd>3</kbd> footprint</span><span><kbd>4</kbd> other</span><span><kbd>M</kbd> missing</span>
+    </div>
+    <div class="stats">
+      <div><b>${s.randomChecked}</b> spot-checked · <b>${s.randomBad}</b> bad</div>
+      <div>Error rate: <b>${s.errorRate === null ? '–' : pct(s.errorRate)}</b>
+        ${s.randomChecked >= 5 ? `<span class="dim">(95% CI ${pct(s.ci95[0])}–${pct(s.ci95[1])})</span>` : ''}</div>
+      <div class="dim">${s.total} ratings total · <kbd>X</kbd> export · <kbd>Z</kbd> undo</div>
+    </div>`;
+}
+
+function renderMode() {
+  const bits = [st.topDown ? 'top-down' : 'chase cam'];
+  if (st.ghost) bits.push('ghost');
+  if (!st.showModel) bits.push('generic boxes');
+  modeEl.textContent = bits.join(' · ');
+}
+
+/* ------------------------------------ input ------------------------------------- */
+
+addEventListener('keydown', (e) => {
+  if (e.metaKey || e.ctrlKey) return;
+  const k = e.key.toLowerCase();
+  if (['arrowup', 'arrowdown', 'arrowleft', 'arrowright', ' '].includes(k)) e.preventDefault();
+  keys.add(k);
+  if (e.repeat) return;
+  switch (k) {
+    case 'n': spotCheck(); break;
+    case 'escape': endSpot(); break;
+    case 'g': rate('good'); break;
+    case '1': rate('roof'); break;
+    case '2': rate('height'); break;
+    case '3': rate('footprint'); break;
+    case '4': rate('other'); break;
+    case 'm': rate('missing'); break;
+    case 'z': undo(); break;
+    case 'x': exportLog(); break;
+    case 'c': st.topDown = !st.topDown; renderMode(); break;
+    case 'v': st.ghost = !st.ghost; toast(st.ghost ? 'Ghost mode: drive through buildings' : 'Collisions on'); renderMode(); break;
+    case 'b': st.showModel = !st.showModel; applyVisibility(); toast(st.showModel ? 'LiDAR model' : 'Generic OSM boxes (compare)'); renderMode(); break;
+    case 't':
+      st.dark = !st.dark;
+      map.setStyle(styleFor(st.dark));
+      break;
+    case 'r': st.orbit = 0; break;
+    case 'h': document.body.classList.toggle('hide-help'); break;
+    case '=': case '+': st.zoom = Math.min(20.5, st.zoom + 0.5); break;
+    case '-': case '_': st.zoom = Math.max(14, st.zoom - 0.5); break;
+    case '[': st.pitch = Math.max(0, st.pitch - 5); break;
+    case ']': st.pitch = Math.min(75, st.pitch + 5); break;
+  }
+});
+addEventListener('keyup', (e) => keys.delete(e.key.toLowerCase()));
+addEventListener('blur', () => keys.clear());
+addEventListener('wheel', (e) => {
+  st.zoom = Math.min(20.5, Math.max(14, st.zoom - e.deltaY * 0.0015));
+}, { passive: true });
+
+/* ------------------------------------- loop ------------------------------------- */
+
+let last = performance.now();
+let lastTarget = 0;
+let lastSave = 0;
+let bonkUntil = 0;
+
+function frame(now: number) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  const down = (...ks: string[]) => ks.some((k) => keys.has(k));
+  const throttle = (down('w', 'arrowup') ? 1 : 0) - (down('s', 'arrowdown') ? 1 : 0);
+  const steerIn = (down('d', 'arrowright') ? 1 : 0) - (down('a', 'arrowleft') ? 1 : 0);
+  const boost = keys.has('shift');
+  const vmax = boost ? 62 : 31; // m/s ≈ 140 / 70 mph
+  const sgn = Math.sign(st.speed);
+
+  if (throttle > 0) st.speed += (st.speed < 0 ? 16 : boost ? 13 : 7) * dt;
+  else if (throttle < 0) st.speed -= (st.speed > 0 ? 16 : 6) * dt;
+  else st.speed -= sgn * Math.min(Math.abs(st.speed), 3 * dt);
+  if (keys.has(' ')) st.speed -= sgn * Math.min(Math.abs(st.speed), 24 * dt);
+  if (st.speed > vmax) st.speed = Math.max(vmax, st.speed - 10 * dt);
+  st.speed = Math.max(-10, st.speed);
+
+  const grip = Math.min(1, Math.abs(st.speed) / 4) / (1 + Math.abs(st.speed) / 28);
+  st.heading = wrapPi(st.heading + steerIn * 2.0 * grip * Math.sign(st.speed || 1) * dt);
+  car.steer += (steerIn * 0.45 - car.steer) * Math.min(1, dt * 10);
+  car.spin += (st.speed * dt) / 0.36;
+
+  if (st.speed !== 0) {
+    // web-mercator metres per real metre at this latitude
+    const k = 1 / Math.cos(Math.atan(Math.sinh(st.y / R)));
+    const nx = st.x + Math.sin(st.heading) * st.speed * dt * k;
+    const ny = st.y + Math.cos(st.heading) * st.speed * dt * k;
+    const nose = 2.4 * Math.sign(st.speed) * k;
+    const hit = !st.ghost && (buildingAt(nx + Math.sin(st.heading) * nose, ny + Math.cos(st.heading) * nose) >= 0 || buildingAt(nx, ny) >= 0);
+    if (hit) {
+      if (Math.abs(st.speed) > 6 && now > bonkUntil) toast('Bonk. (V = ghost mode)');
+      bonkUntil = now + 1200;
+      st.speed = -st.speed * 0.25;
+    } else {
+      st.x = nx;
+      st.y = ny;
+    }
+  }
+
+  // Orbit (Q/E) and a chase camera that lags slightly behind the car's heading.
+  if (down('q')) st.orbit = wrapPi(st.orbit - 1.6 * dt);
+  if (down('e')) st.orbit = wrapPi(st.orbit + 1.6 * dt);
+  st.camBearing = wrapPi(st.camBearing + wrapPi(st.heading - st.camBearing) * Math.min(1, dt * 3.5));
+
+  const ll = toLngLat(st.x, st.y);
+  car.lngLat = ll;
+  car.heading = st.heading;
+  const speedZoom = Math.min(1.8, Math.abs(st.speed) / 34);
+  map.jumpTo({
+    center: ll,
+    zoom: st.zoom - speedZoom,
+    bearing: st.topDown ? 0 : (st.camBearing + st.orbit) * DEG,
+    pitch: st.topDown ? 0 : st.pitch,
+    padding: { top: st.topDown ? 0 : innerHeight * 0.32, bottom: 0, left: 0, right: 0 },
+  });
+
+  speedEl.textContent = String(Math.round(Math.abs(st.speed) * 2.23694));
+  speedEl.parentElement!.classList.toggle('boost', boost && st.speed > 31);
+
+  if (now - lastTarget > 120) {
+    lastTarget = now;
+    pickTarget();
+    applyVisibility();
+  }
+  if (now - lastSave > 1000) {
+    lastSave = now;
+    localStorage.setItem(LS_POS, JSON.stringify({ x: st.x, y: st.y, h: st.heading }));
+  }
+  requestAnimationFrame(frame);
+}
+
+renderPanel();
+renderMode();
+requestAnimationFrame(frame);
+loadTown().catch((err) => {
+  loading.textContent = `Could not load the town model: ${err}`;
+});
+(window as unknown as { __drive: unknown }).__drive = { st, keys, spotCheck, summary };

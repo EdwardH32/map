@@ -49,7 +49,25 @@ interface Builder {
 
 const newBuilder = (): Builder => ({ wallPos: [], wallNrm: [], roofPos: [], roofNrm: [], roofPal: [], edge: [] });
 
-function parse(buf: ArrayBuffer): Map<string, Builder> {
+export const ROOF_NAMES = ['flat', 'gable', 'hip', 'cross-gable'] as const;
+
+/** Per-building metadata, in file order. Coordinates are web-mercator metres relative to the town origin. */
+export interface BuildingInfo {
+  count: number;
+  cx: Float32Array;
+  cy: Float32Array;
+  /** footprint area in web-mercator m² (multiply by cos²(lat) for true m²) */
+  area: Float32Array;
+  height: Float32Array;
+  kind: Uint8Array;
+  /** bit 0: house-sized, bit 1: height measured from LiDAR */
+  flags: Uint8Array;
+  /** outer footprint ring of building i: ring[ringOff[i]*2 .. ringOff[i+1]*2) as x,y pairs */
+  ringOff: Uint32Array;
+  ring: Float32Array;
+}
+
+function parse(buf: ArrayBuffer): { chunks: Map<string, Builder>; info: BuildingInfo } {
   const dv = new DataView(buf);
   if (String.fromCharCode(dv.getUint8(0), dv.getUint8(1), dv.getUint8(2), dv.getUint8(3)) !== 'RMB1') {
     throw new Error('Not a town model file');
@@ -61,6 +79,19 @@ function parse(buf: ArrayBuffer): Map<string, Builder> {
   const vx: number[] = [];
   const vy: number[] = [];
   const vz: number[] = [];
+
+  const info: BuildingInfo = {
+    count,
+    cx: new Float32Array(count),
+    cy: new Float32Array(count),
+    area: new Float32Array(count),
+    height: new Float32Array(count),
+    kind: new Uint8Array(count),
+    flags: new Uint8Array(count),
+    ringOff: new Uint32Array(count + 1),
+    ring: new Float32Array(0),
+  };
+  const ringXY: number[] = [];
 
   for (let b = 0; b < count; b++) {
     const kind = dv.getUint8(o);
@@ -95,7 +126,25 @@ function parse(buf: ArrayBuffer): Map<string, Builder> {
 
     // Pick a roof colour: flat roofs grey; pitched roofs vary per building.
     const pal = kind === 0 ? 255 : (Math.imul(b, 2654435761) >>> 0) % 6;
-    void flags;
+
+    // Metadata for inspection tools (drive / QC mode).
+    info.kind[b] = kind;
+    info.flags[b] = flags;
+    let top = 0;
+    for (let i = 0; i < nV; i++) top = Math.max(top, vz[i]);
+    info.height[b] = top;
+    const outer = rings[0] ?? [];
+    let sx = 0, sy = 0, a2 = 0;
+    for (let i = 0; i < outer.length; i++) {
+      const p = outer[i], q = outer[(i + 1) % outer.length];
+      sx += vx[p]; sy += vy[p];
+      a2 += vx[p] * vy[q] - vx[q] * vy[p];
+      ringXY.push(vx[p], vy[p]);
+    }
+    info.cx[b] = outer.length ? sx / outer.length : ax / 10;
+    info.cy[b] = outer.length ? sy / outer.length : ay / 10;
+    info.area[b] = Math.abs(a2) / 2;
+    info.ringOff[b + 1] = info.ringOff[b] + outer.length;
 
     // Walls: one quad per ring edge, from the ground to the roof line.
     for (const r of rings) {
@@ -172,7 +221,8 @@ function parse(buf: ArrayBuffer): Map<string, Builder> {
       }
     }
   }
-  return chunks;
+  info.ring = Float32Array.from(ringXY);
+  return { chunks, info };
 }
 
 /* ------------------------------------------------------------------------------------ */
@@ -197,6 +247,7 @@ export class TownModel {
   private edgeMat: THREE.LineBasicMaterial;
   private model = new THREE.Matrix4();
   private theme: Theme;
+  readonly info: BuildingInfo;
 
   constructor(entry: TownIndexEntry, buf: ArrayBuffer, theme: Theme) {
     this.entry = entry;
@@ -206,7 +257,9 @@ export class TownModel {
     this.roofMat = new THREE.MeshToonMaterial({ gradientMap: grad, vertexColors: true, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 });
     this.edgeMat = new THREE.LineBasicMaterial({ transparent: true });
 
-    for (const B of parse(buf).values()) {
+    const parsed = parse(buf);
+    this.info = parsed.info;
+    for (const B of parsed.chunks.values()) {
       const wg = new THREE.BufferGeometry();
       wg.setAttribute('position', new THREE.Float32BufferAttribute(B.wallPos, 3));
       wg.setAttribute('normal', new THREE.Float32BufferAttribute(B.wallNrm, 3));

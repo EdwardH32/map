@@ -551,3 +551,5 @@ input { font: inherit; color: inherit; }
 .dark .maplibregl-ctrl-attrib { background: rgba(38, 47, 63, 0.8); color: #98a4bb; }
 .dark .maplibregl-ctrl-attrib a { color: #98a4bb; }
 .dark .maplibregl-ctrl-attrib-button { filter: invert(1); }
+
+.drive-link { display: block; padding: 12px 2px; color: var(--accent); font-weight: 500; text-decoration: none; font-size: 14px; }

@@ -88,6 +88,13 @@ python3 -m venv .venv-geo
 .venv-geo/bin/python tools/town-model/model_town.py --town Fairfield --region US-CT --lidar CT_Statewide_B1_2016 --out public/models
 ```
 
+### Drive & QC mode
+
+Open `/drive.html` (or Settings → *Test-drive the 3D town models*). Drive with WASD, Shift to boost.
+Press **N** to jump to a random building in town and rate it: **G** good, **1** roof wrong, **2** height wrong,
+**3** footprint wrong, **4** other, **M** a building is missing here. Random spot checks give an honest error rate
+with a 95% confidence interval; **X** exports every rating as JSON (with coordinates) to feed back into the pipeline.
+
 It downloads about 2.5 GB of laser points for a town this size and takes about 10 minutes on a decent connection.
 Stages cache in `--work` (default `.town-work/`), so reruns are fast.
 

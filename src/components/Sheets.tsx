@@ -233,6 +233,7 @@ export function SettingsSheet({
         hint={trafficAvailable ? 'TomTom traffic flow overlay' : 'Set VITE_TOMTOM_KEY to enable'}
       />
       <Toggle s={s} set={set} k="buildings3d" label="3D buildings" hint="Turn off if the map feels slow on an older phone" />
+      <a className="drive-link" href="/drive.html">Test-drive the 3D town models (keyboard, QC mode) →</a>
       <Toggle s={s} set={set} k="imperial" label="Miles & feet" />
       <Toggle s={s} set={set} k="muted" label="Mute voice" />
       <Toggle s={s} set={set} k="sim" label="Simulate driving" hint="Fakes GPS along the route. For testing at your desk." />
