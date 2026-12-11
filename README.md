@@ -67,6 +67,30 @@ and set the same `VITE_*` env vars in the host's dashboard.
 npm run build
 ```
 
+## Detailed 3D towns (LiDAR models)
+
+Everywhere else gets generic OSM boxes. A town listed in `public/models/index.json` gets a full model instead:
+every building with its real LiDAR height and a fitted roof (flat, gable, cross-gable or hip). It is drawn by
+three.js in the same cartoon style. Fairfield, CT ships in the repo. The model loads only once you zoom in near the town.
+
+To build another town (US only for now, because it uses USGS 3DEP LiDAR), first find the LiDAR project name
+that covers it. It is the folder name in the `usgs-lidar-public` S3 bucket, for example `CT_Statewide_B1_2016`.
+
+```bash
+python3 -m venv .venv-geo
+```
+
+```bash
+.venv-geo/bin/pip install -r tools/town-model/requirements.txt
+```
+
+```bash
+.venv-geo/bin/python tools/town-model/model_town.py --town Fairfield --region US-CT --lidar CT_Statewide_B1_2016 --out public/models
+```
+
+It downloads about 2.5 GB of laser points for a town this size and takes about 10 minutes on a decent connection.
+Stages cache in `--work` (default `.town-work/`), so reruns are fast.
+
 ## Before real-world use
 
 The defaults are free **public demo servers**. They are fine for you and a few friends, not for an actual user base:
@@ -97,6 +121,7 @@ src/
   lib/geo.ts              snapping, distances, bearings
   lib/backend.ts          Supabase backend + local demo backend
   lib/geocode.ts          Photon search / reverse geocoding
+  map/townModels.ts       three.js renderer for LiDAR town models (tools/town-model builds them)
   components/             search bar, nav banner/footer, sheets, report cards
 supabase/migrations/      database schema, RLS, points logic
 ```

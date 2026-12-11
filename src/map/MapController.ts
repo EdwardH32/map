@@ -5,6 +5,8 @@ import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import { MAP_STYLE_DAY, MAP_STYLE_NIGHT, TOMTOM_KEY } from '../config';
 import { buildStyle } from './style';
+import { boundsOverlap, loadTownIndex, viewOverlapsTown, type TownIndexEntry } from './townIndex';
+import type { TownModel } from './townModels';
 
 const styleFor = (dark: boolean) => (dark ? MAP_STYLE_NIGHT || buildStyle('night') : MAP_STYLE_DAY || buildStyle('day'));
 import { boundsOf } from '../lib/geo';
@@ -23,6 +25,10 @@ export class MapController {
   private remaining: LngLat[] | null = null;
   private trafficOn = false;
   private buildings3d = true;
+  private townIndex: TownIndexEntry[] = [];
+  private towns = new Map<string, TownModel>();
+  private townsLoading = new Set<string>();
+  private townCheckQueued = false;
   private dark: boolean;
   private user: Marker | null = null;
   private dest: Marker | null = null;
@@ -49,6 +55,8 @@ export class MapController {
     this.map.addControl(new AttributionControl({ compact: true }), 'top-left');
 
     const m = this.map;
+    // ?debug exposes the map for automated screenshots / poking around in devtools.
+    if (import.meta.env.DEV || location.search.includes('debug')) (window as unknown as { __map: MLMap }).__map = m;
     m.on('style.load', () => this.installLayers());
     m.on('contextmenu', (e) => this.onLongPress?.([e.lngLat.lng, e.lngLat.lat]));
     m.on('click', 'route-alt', (e) => {
@@ -65,6 +73,19 @@ export class MapController {
     m.on('pitchstart', userMoved);
 
     m.on('moveend', () => this.onViewChange?.());
+    // Detailed town models: load when in view, swap out generic buildings while on screen.
+    loadTownIndex().then((idx) => {
+      this.townIndex = idx;
+      this.checkTowns();
+    });
+    m.on('move', () => {
+      if (this.townCheckQueued) return;
+      this.townCheckQueued = true;
+      requestAnimationFrame(() => {
+        this.townCheckQueued = false;
+        this.checkTowns();
+      });
+    });
     m.on('pitchend', () => this.onPitchChange?.(m.getPitch() > 10));
 
     // Touch long-press → same as right-click.
@@ -146,6 +167,47 @@ export class MapController {
         firstSymbol,
       );
     }
+
+    for (const t of this.towns.values()) this.addTownLayer(t);
+    this.applyBuildings3d();
+  }
+
+  /* ---------------------------- detailed town models ---------------------------- */
+
+  private townLayerId(t: TownModel) {
+    return `town-${t.entry.slug}`;
+  }
+
+  private addTownLayer(t: TownModel) {
+    const m = this.map;
+    const id = this.townLayerId(t);
+    if (!m.isStyleLoaded() || m.getLayer(id)) return;
+    t.setTheme(this.dark ? 'night' : 'day');
+    // Above roads and generic buildings, below the route line and labels.
+    m.addLayer(t.layer(id), m.getLayer('route-alt') ? 'route-alt' : undefined);
+    m.setLayerZoomRange(id, 14, 24);
+  }
+
+  private checkTowns() {
+    if (!this.townIndex.length) return;
+    const b = this.map.getBounds();
+    const [w, s, e, n] = [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()];
+    if (this.buildings3d && this.map.getZoom() >= 13) {
+      for (const entry of this.townIndex) {
+        if (this.towns.has(entry.slug) || this.townsLoading.has(entry.slug) || !boundsOverlap(entry, w, s, e, n)) continue;
+        this.townsLoading.add(entry.slug);
+        import('./townModels')
+          .then(({ loadTownModel }) => loadTownModel(entry, this.dark ? 'night' : 'day'))
+          .then((t) => {
+            this.towns.set(entry.slug, t);
+            this.addTownLayer(t);
+            this.applyBuildings3d();
+          })
+          .catch((err) => console.warn('town model', entry.slug, err))
+          .finally(() => this.townsLoading.delete(entry.slug));
+      }
+    }
+    this.applyBuildings3d();
   }
 
   private routesFC(): FC {
@@ -182,18 +244,34 @@ export class MapController {
   setDark(dark: boolean) {
     if (dark === this.dark) return;
     this.dark = dark;
+    for (const t of this.towns.values()) t.setTheme(dark ? 'night' : 'day');
     this.map.setStyle(styleFor(dark), { diff: false });
   }
 
   setBuildings3d(on: boolean) {
     this.buildings3d = on;
-    this.applyBuildings3d();
+    this.checkTowns();
   }
 
   private applyBuildings3d() {
-    for (const id of ['building-shadow', 'building-3d', 'building-roof']) {
-      if (this.map.getLayer(id)) this.map.setLayoutProperty(id, 'visibility', this.buildings3d ? 'visible' : 'none');
+    const m = this.map;
+    let inTown = false;
+    if (this.towns.size) {
+      const b = m.getBounds();
+      for (const t of this.towns.values()) {
+        if (viewOverlapsTown(t.entry, b.getWest(), b.getSouth(), b.getEast(), b.getNorth())) inTown = true;
+      }
     }
+    const set = (id: string, on: boolean) => {
+      if (m.getLayer(id) && m.getLayoutProperty(id, 'visibility') !== (on ? 'visible' : 'none')) {
+        m.setLayoutProperty(id, 'visibility', on ? 'visible' : 'none');
+      }
+    };
+    set('building-shadow', this.buildings3d);
+    // Generic OSM boxes give way to the detailed model while it's on screen.
+    set('building-3d', this.buildings3d && !inTown);
+    set('building-roof', this.buildings3d && !inTown);
+    for (const t of this.towns.values()) set(this.townLayerId(t), this.buildings3d);
   }
 
   /** Toggle between flat top-down and a tilted 3D view. Returns true if now tilted. */

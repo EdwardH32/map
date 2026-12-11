@@ -1,0 +1,6 @@
+laspy==2.7.0
+lazrs==0.8.2
+numpy==2.5.5
+pyarrow==26.0.1
+pyproj==3.8.0
+shapely==2.2.0
