@@ -65,7 +65,23 @@ interface QCEntry {
 
 const LS_POS = 'drive-pos';
 const LS_LOG = 'qc-log';
-const saved = JSON.parse(localStorage.getItem(LS_POS) || 'null') as { x: number; y: number; h: number } | null;
+// Storage can be missing or throw (sandboxed frames, private mode): never let it break the game.
+function lsGet<T>(key: string, fallback: T): T {
+  try {
+    const v = localStorage.getItem(key);
+    return v ? (JSON.parse(v) as T) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+function lsSet(key: string, value: unknown) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    /* not available: ratings live for this session only */
+  }
+}
+const saved = lsGet(LS_POS, null) as { x: number; y: number; h: number } | null;
 const START = fromLngLat(-73.2562, 41.1417); // downtown Fairfield, Post Rd
 
 const car = new CarLayer();
@@ -81,10 +97,10 @@ const st = {
   topDown: false,
   ghost: false,
   showModel: true,
-  dark: (JSON.parse(localStorage.getItem('settings') || '{}') as { dark?: boolean }).dark ?? true,
+  dark: lsGet<{ dark?: boolean }>('settings', {}).dark ?? true,
 };
 const keys = new Set<string>();
-let log: QCEntry[] = JSON.parse(localStorage.getItem(LS_LOG) || '[]');
+let log: QCEntry[] = lsGet<QCEntry[]>(LS_LOG, []);
 let town: TownModel | null = null;
 let entry: TownIndexEntry | null = null;
 let spot = -1; // building index under random spot-check, -1 = free driving
@@ -298,7 +314,7 @@ function pickTarget() {
 /* ---------------------------------- QC actions ---------------------------------- */
 
 function saveLog() {
-  localStorage.setItem(LS_LOG, JSON.stringify(log));
+  lsSet(LS_LOG, log);
   refreshMarks();
   renderPanel();
 }
@@ -363,9 +379,29 @@ function spotCheck() {
   const k = 1 / Math.cos(Math.atan(Math.sinh((I.cy[i] + oy) / R)));
   const size = Math.sqrt(I.area[i]) / k; // true metres
   const d = 16 + size * 0.9;
-  const th = Math.random() * Math.PI * 2;
-  st.x = I.cx[i] + ox + Math.sin(th) * d * k;
-  st.y = I.cy[i] + oy + Math.cos(th) * d * k;
+  // Try 16 directions; take the first where the car sits on open ground with a clear view of the target.
+  const tx = I.cx[i] + ox, ty = I.cy[i] + oy;
+  const start = Math.random() * Math.PI * 2;
+  let th = start, fallback = NaN;
+  for (let n = 0; n < 16; n++) {
+    const a = start + (n * Math.PI * 2) / 16;
+    const px = tx + Math.sin(a) * d * k, py = ty + Math.cos(a) * d * k;
+    if (buildingAt(px, py) >= 0) continue;
+    if (Number.isNaN(fallback)) fallback = a;
+    let clear = true;
+    for (let t = 0.1; t < 0.9 && clear; t += 0.08) {
+      const b = buildingAt(px + (tx - px) * t, py + (ty - py) * t);
+      if (b >= 0 && b !== i) clear = false;
+    }
+    if (clear) {
+      fallback = NaN;
+      th = a;
+      break;
+    }
+  }
+  if (!Number.isNaN(fallback)) th = fallback;
+  st.x = tx + Math.sin(th) * d * k;
+  st.y = ty + Math.cos(th) * d * k;
   st.heading = st.camBearing = wrapPi(th + Math.PI);
   st.speed = 0;
   st.orbit = 0;
@@ -402,16 +438,39 @@ function summary() {
   return { randomChecked: rand.length, randomBad: bad.length, errorRate: rand.length ? bad.length / rand.length : null, ci95: [lo, hi], byVerdict, total: log.length };
 }
 
+function exportJSON() {
+  return JSON.stringify({ exported: new Date().toISOString(), town: entry?.slug, summary: summary(), entries: log }, null, 2);
+}
+
 function exportLog() {
-  const blob = new Blob([JSON.stringify({ exported: new Date().toISOString(), town: entry?.slug, summary: summary(), entries: log }, null, 2)], {
-    type: 'application/json',
-  });
+  const dlg = $('export');
+  ($('export-text') as HTMLTextAreaElement).value = exportJSON();
+  $('export-count').textContent = `${log.length} rating${log.length === 1 ? '' : 's'}`;
+  dlg.classList.add('open');
+}
+
+function closeExport() {
+  $('export').classList.remove('open');
+}
+
+async function copyExport() {
+  const ta = $('export-text') as HTMLTextAreaElement;
+  try {
+    await navigator.clipboard.writeText(ta.value);
+    toast('Copied. Paste it to Claude or into a .json file');
+  } catch {
+    ta.focus();
+    ta.select();
+    toast('Select-all is done: press Ctrl/Cmd+C');
+  }
+}
+
+function downloadExport() {
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
+  a.href = URL.createObjectURL(new Blob([exportJSON()], { type: 'application/json' }));
   a.download = `${entry?.slug ?? 'town'}-qc-${new Date().toISOString().slice(0, 10)}.json`;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-  toast(`Exported ${log.length} ratings`);
 }
 
 /* ------------------------------------- HUD -------------------------------------- */
@@ -435,17 +494,20 @@ function renderPanel() {
   const pct = (v: number) => `${(v * 100).toFixed(1)}%`;
   const tgt = target >= 0 ? `<div class="tgt"><b>#${target}</b> ${describe(target)}</div>` : '<div class="tgt dim">No building targeted</div>';
   panel.innerHTML = `
-    <div class="ph">${spot >= 0 ? '<span class="badge">SPOT CHECK</span>' : 'Free drive'}</div>
+    <div class="ph">${spot >= 0 ? '<span class="badge">SPOT CHECK</span>' : 'Free drive'}
+      <button class="chip spot-btn" data-k="n"><kbd>N</kbd> ${spot >= 0 ? 'skip' : 'random spot check'}</button></div>
     ${tgt}
     <div class="keys-rate">
-      <span><kbd>G</kbd> good</span><span><kbd>1</kbd> roof</span><span><kbd>2</kbd> height</span>
-      <span><kbd>3</kbd> footprint</span><span><kbd>4</kbd> other</span><span><kbd>M</kbd> missing</span>
+      <button class="chip good" data-k="g"><kbd>G</kbd> good</button><button class="chip" data-k="1"><kbd>1</kbd> roof</button>
+      <button class="chip" data-k="2"><kbd>2</kbd> height</button><button class="chip" data-k="3"><kbd>3</kbd> footprint</button>
+      <button class="chip" data-k="4"><kbd>4</kbd> other</button><button class="chip" data-k="m"><kbd>M</kbd> missing</button>
     </div>
     <div class="stats">
       <div><b>${s.randomChecked}</b> spot-checked · <b>${s.randomBad}</b> bad</div>
       <div>Error rate: <b>${s.errorRate === null ? '–' : pct(s.errorRate)}</b>
         ${s.randomChecked >= 5 ? `<span class="dim">(95% CI ${pct(s.ci95[0])}–${pct(s.ci95[1])})</span>` : ''}</div>
-      <div class="dim">${s.total} ratings total · <kbd>X</kbd> export · <kbd>Z</kbd> undo</div>
+      <div class="dim row">${s.total} ratings total
+        <button class="chip" data-k="x"><kbd>X</kbd> export</button><button class="chip" data-k="z"><kbd>Z</kbd> undo</button></div>
     </div>`;
 }
 
@@ -458,12 +520,7 @@ function renderMode() {
 
 /* ------------------------------------ input ------------------------------------- */
 
-addEventListener('keydown', (e) => {
-  if (e.metaKey || e.ctrlKey) return;
-  const k = e.key.toLowerCase();
-  if (['arrowup', 'arrowdown', 'arrowleft', 'arrowright', ' '].includes(k)) e.preventDefault();
-  keys.add(k);
-  if (e.repeat) return;
+function action(k: string) {
   switch (k) {
     case 'n': spotCheck(); break;
     case 'escape': endSpot(); break;
@@ -489,7 +546,55 @@ addEventListener('keydown', (e) => {
     case '[': st.pitch = Math.max(0, st.pitch - 5); break;
     case ']': st.pitch = Math.min(75, st.pitch + 5); break;
   }
+}
+
+addEventListener('keydown', (e) => {
+  if (e.metaKey || e.ctrlKey || (e.target as HTMLElement).tagName === 'TEXTAREA') return;
+  if ($('export').classList.contains('open')) {
+    if (e.key === 'Escape') closeExport();
+    return;
+  }
+  const k = e.key.toLowerCase();
+  if (['arrowup', 'arrowdown', 'arrowleft', 'arrowright', ' '].includes(k)) e.preventDefault();
+  keys.add(k);
+  if (!e.repeat) action(k);
 });
+document.addEventListener('click', (e) => {
+  const b = (e.target as HTMLElement).closest<HTMLElement>('[data-k]');
+  if (b?.dataset.k) action(b.dataset.k);
+});
+$('export-close').addEventListener('click', closeExport);
+$('export-copy').addEventListener('click', copyExport);
+$('export-dl').addEventListener('click', downloadExport);
+
+// Touch: hold-to-drive pedals and steering.
+for (const b of document.querySelectorAll<HTMLElement>('[data-hold]')) {
+  const k = b.dataset.hold!;
+  const up = () => {
+    keys.delete(k);
+    b.classList.remove('on');
+  };
+  b.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    b.setPointerCapture(e.pointerId);
+    keys.add(k);
+    b.classList.add('on');
+  });
+  b.addEventListener('pointerup', up);
+  b.addEventListener('pointercancel', up);
+  b.addEventListener('lostpointercapture', up);
+}
+
+// Keys only reach the page while it has focus (it may sit inside a frame): say so instead of silently ignoring them.
+const focusEl = $('focus');
+const syncFocus = () => focusEl.classList.toggle('show', !document.hasFocus() && !matchMedia('(pointer: coarse)').matches);
+addEventListener('focus', syncFocus);
+addEventListener('blur', syncFocus);
+focusEl.addEventListener('click', () => {
+  window.focus();
+  focusEl.classList.remove('show');
+});
+setTimeout(syncFocus, 300);
 addEventListener('keyup', (e) => keys.delete(e.key.toLowerCase()));
 addEventListener('blur', () => keys.clear());
 addEventListener('wheel', (e) => {
@@ -569,7 +674,7 @@ function frame(now: number) {
   }
   if (now - lastSave > 1000) {
     lastSave = now;
-    localStorage.setItem(LS_POS, JSON.stringify({ x: st.x, y: st.y, h: st.heading }));
+    lsSet(LS_POS, { x: st.x, y: st.y, h: st.heading });
   }
   requestAnimationFrame(frame);
 }

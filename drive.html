@@ -7,14 +7,14 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Rubik:wght@400;500;700;800&display=swap" rel="stylesheet" />
-    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <link rel="icon" type="image/svg+xml" href="icon.svg" />
     <title>Roam · Drive &amp; QC</title>
   </head>
   <body>
     <div id="map"></div>
     <div id="loading">Loading…</div>
     <div id="help">
-      <div class="title">Drive &amp; QC <a href="/">← back to the app</a></div>
+      <div class="title"><span data-k="h">Drive &amp; QC</span> <a href="./">← app</a></div>
       <div class="rows">
         <span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> drive</span>
         <span><kbd>Shift</kbd> boost</span>
@@ -30,6 +30,22 @@
     <div id="panel"></div>
     <div id="speedo"><span id="speed">0</span><small>mph</small><div id="mode"></div></div>
     <div id="toast"></div>
+    <div id="touch">
+      <div class="steer"><button data-hold="a" aria-label="Steer left">◀</button><button data-hold="d" aria-label="Steer right">▶</button></div>
+      <div class="pedals"><button data-hold="s" class="brake">Brake</button><button data-hold="w" class="gas">Gas</button></div>
+    </div>
+    <button id="focus">Click here to drive. Keys work once the page has focus</button>
+    <div id="export" role="dialog" aria-label="Export QC ratings">
+      <div class="box">
+        <div class="eh"><b>QC export</b> <span id="export-count" class="dim"></span></div>
+        <textarea id="export-text" spellcheck="false" readonly></textarea>
+        <div class="eb">
+          <button id="export-copy" class="primary">Copy JSON</button>
+          <button id="export-dl">Download .json</button>
+          <button id="export-close">Close</button>
+        </div>
+      </div>
+    </div>
     <script type="module" src="/src/drive/main.ts"></script>
   </body>
 </html>

@@ -11,6 +11,17 @@ import type {
 export type Theme = 'night' | 'day';
 
 const TILES = import.meta.env.VITE_VECTOR_TILES || 'https://tiles.openfreemap.org/planet';
+/** Local GeoJSON basemap (folder with transportation.geojson + water.geojson) for sandboxed/offline builds. */
+const BASEMAP = import.meta.env.VITE_BASEMAP_GEOJSON;
+const pageRelative = (u: string) => (/^[a-z]+:|^\//i.test(u) ? u : location.href.replace(/[#?].*$/, '').replace(/[^/]*$/, '') + u);
+
+/** VITE_VECTOR_TILES may be a TileJSON URL or a {z}/{x}/{y} template, absolute or relative to the page. */
+function vectorSource() {
+  const abs = pageRelative(TILES);
+  return TILES.includes('{z}')
+    ? { type: 'vector' as const, tiles: [abs], minzoom: 0, maxzoom: 14 }
+    : { type: 'vector' as const, url: abs };
+}
 const GLYPHS = import.meta.env.VITE_GLYPHS || 'https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf';
 const FONT = ['Noto Sans Regular'];
 const FONT_BOLD = ['Noto Sans Bold'];
@@ -509,6 +520,29 @@ export function buildStyle(theme: Theme): StyleSpecification {
     },
   ];
 
+  if (BASEMAP) {
+    // Swap the vector tiles for two local GeoJSON files; layers from other source-layers have no data, so drop them.
+    const dir = pageRelative(BASEMAP.replace(/\/?$/, '/'));
+    const local = layers
+      .filter((l) => !('source' in l) || ['transportation', 'water'].includes((l as { 'source-layer'?: string })['source-layer'] ?? ''))
+      .map((l) => {
+        if (!('source' in l)) return l;
+        const { 'source-layer': sl, ...rest } = l as LayerSpecification & { 'source-layer': string };
+        return { ...rest, source: sl } as LayerSpecification;
+      });
+    return {
+      version: 8,
+      name: `roam-${theme}-local`,
+      glyphs: GLYPHS,
+      light: { anchor: 'viewport', color: theme === 'night' ? '#d6e2ff' : '#ffffff', intensity: theme === 'night' ? 0.4 : 0.15, position: [1.15, 300, 40] },
+      sources: {
+        transportation: { type: 'geojson', data: `${dir}transportation.geojson`, tolerance: 0.5 },
+        water: { type: 'geojson', data: `${dir}water.geojson` },
+      },
+      layers: local,
+    };
+  }
+
   return {
     version: 8,
     name: `roam-${theme}`,
@@ -517,7 +551,7 @@ export function buildStyle(theme: Theme): StyleSpecification {
       theme === 'night'
         ? { anchor: 'viewport', color: '#d6e2ff', intensity: 0.4, position: [1.15, 300, 40] }
         : { anchor: 'viewport', color: '#ffffff', intensity: 0.15, position: [1.15, 300, 40] },
-    sources: { omt: { type: 'vector', url: TILES } },
+    sources: { omt: vectorSource() },
     layers,
   };
 }

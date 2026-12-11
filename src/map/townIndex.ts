@@ -14,7 +14,7 @@ export interface TownIndexEntry {
 
 export async function loadTownIndex(): Promise<TownIndexEntry[]> {
   try {
-    const res = await fetch('/models/index.json');
+    const res = await fetch(`${import.meta.env.BASE_URL}models/index.json`);
     if (!res.ok) return [];
     return (await res.json()).towns ?? [];
   } catch {

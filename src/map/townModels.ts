@@ -349,7 +349,14 @@ export class TownModel {
 /* ------------------------------------------------------------------------------------ */
 
 export async function loadTownModel(entry: TownIndexEntry, theme: Theme): Promise<TownModel> {
-  const res = await fetch(`/models/${entry.file}`);
+  const res = await fetch(`${import.meta.env.BASE_URL}models/${entry.file}`);
   if (!res.ok) throw new Error(`Model ${entry.slug} failed to load (${res.status})`);
+  // Hosts that only serve text can carry the model as base64 (*.b64.txt).
+  if (entry.file.endsWith('.b64.txt')) {
+    const bin = atob((await res.text()).trim());
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new TownModel(entry, bytes.buffer, theme);
+  }
   return new TownModel(entry, await res.arrayBuffer(), theme);
 }

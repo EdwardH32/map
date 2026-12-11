@@ -6,6 +6,7 @@ interface ImportMetaEnv {
   readonly VITE_MAP_STYLE_NIGHT?: string;
   readonly VITE_VECTOR_TILES?: string;
   readonly VITE_GLYPHS?: string;
+  readonly VITE_BASEMAP_GEOJSON?: string;
   readonly VITE_OSRM_URL?: string;
   readonly VITE_GEOCODER_URL?: string;
   readonly VITE_TOMTOM_KEY?: string;
