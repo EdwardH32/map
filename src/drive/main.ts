@@ -1,5 +1,5 @@
 // Drive mode: WASD a little car around a LiDAR town model and QC-check the buildings.
-import { Map as MLMap, Marker, setWorkerUrl, type GeoJSONSource } from 'maplibre-gl';
+import { Map as MLMap, setWorkerUrl, type GeoJSONSource } from 'maplibre-gl';
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import type { Feature, FeatureCollection } from 'geojson';
@@ -125,10 +125,6 @@ const map = new MLMap({
 });
 (window as unknown as { __map: MLMap }).__map = map;
 
-const pinEl = document.createElement('div');
-pinEl.className = 'qc-pin';
-pinEl.innerHTML = '<div class="qc-pin-label"></div><div class="qc-pin-stem"></div>';
-const pin = new Marker({ element: pinEl, anchor: 'bottom' });
 
 function install() {
   if (!map.getSource('qc-target')) {
@@ -276,14 +272,7 @@ function setTarget(i: number, force = false) {
   const src = map.getSource('qc-target') as GeoJSONSource | undefined;
   const f = targetFeature(i);
   src?.setData({ type: 'FeatureCollection', features: f ? [f] : [] });
-  if (f && town && entry) {
-    const [ox, oy] = entry.origin3857;
-    pin.setLngLat(toLngLat(town.info.cx[i] + ox, town.info.cy[i] + oy)).addTo(map);
-    (pinEl.firstChild as HTMLElement).textContent = describe(i);
-    pinEl.classList.toggle('spot', i === spot);
-  } else {
-    pin.remove();
-  }
+  chooseLabels();
   renderPanel();
 }
 
@@ -311,10 +300,91 @@ function pickTarget() {
   setTarget(best);
 }
 
+/* ------------------------------- building numbers ------------------------------- */
+
+// Every building near the car gets a floating "#1234" over its roof: the same number the panel and the export use.
+const MAX_LABELS = 36;
+const labelsEl = document.getElementById('labels')!;
+const labelPool: HTMLDivElement[] = [];
+let labelSet: number[] = [];
+let showLabels = true;
+let rated = new Map<number, Verdict>(log.map((e) => [e.idx, e.verdict]));
+
+function chooseLabels() {
+  const next: number[] = [];
+  if (town && entry && showLabels) {
+    const I = town.info;
+    const [ox, oy] = entry.origin3857;
+    const k = 1 / Math.cos(Math.atan(Math.sinh(st.y / R)));
+    const look = st.topDown ? null : st.camBearing + st.orbit;
+    const range = st.topDown ? 140 : 120;
+    const cand: [number, number][] = [];
+    for (const i of cellsNear(st.x, st.y, range * k)) {
+      const dx = (I.cx[i] + ox - st.x) / k, dy = (I.cy[i] + oy - st.y) / k;
+      const d = Math.hypot(dx, dy);
+      if (d > range) continue;
+      if (look !== null && d > 15 && (dx * Math.sin(look) + dy * Math.cos(look)) / d < -0.2) continue;
+      cand.push([d, i]);
+    }
+    cand.sort((a, b) => a[0] - b[0]);
+    for (const [, i] of cand.slice(0, MAX_LABELS)) next.push(i);
+  }
+  if (target >= 0 && !next.includes(target)) next.push(target);
+  labelSet = next;
+  while (labelPool.length < labelSet.length) {
+    const el = document.createElement('div');
+    el.className = 'bnum';
+    labelsEl.appendChild(el);
+    labelPool.push(el);
+  }
+  labelPool.forEach((el, j) => {
+    const i = labelSet[j];
+    if (i === undefined) {
+      el.style.display = 'none';
+      return;
+    }
+    const v = rated.get(i);
+    const isTarget = i === target;
+    el.className = `bnum${isTarget ? (i === spot ? ' spot' : ' target') : ''}${v ? (v === 'good' ? ' good' : ' bad') : ''}`;
+    el.textContent = `${v ? (v === 'good' ? '✓ ' : '✗ ') : ''}#${i}${isTarget ? ` · ${describe(i)}` : ''}`;
+  });
+  placeLabels();
+}
+
+/** Project each label to the screen with the matrix the model was just drawn with, so they stick to the roofs. */
+function placeLabels() {
+  if (!town) return;
+  const I = town.info;
+  const m = town.lastMVP.elements;
+  const W = map.getCanvas().clientWidth, H = map.getCanvas().clientHeight;
+  labelPool.forEach((el, j) => {
+    const i = labelSet[j];
+    if (i === undefined) return;
+    const x = I.cx[i], y = I.cy[i], z = I.height[i] + 1.2;
+    const cw = m[3] * x + m[7] * y + m[11] * z + m[15];
+    if (cw <= 0) {
+      el.style.display = 'none';
+      return;
+    }
+    const sx = ((m[0] * x + m[4] * y + m[8] * z + m[12]) / cw + 1) * 0.5 * W;
+    const sy = (1 - (m[1] * x + m[5] * y + m[9] * z + m[13]) / cw) * 0.5 * H;
+    if (sx < -60 || sx > W + 60 || sy < -30 || sy > H + 30) {
+      el.style.display = 'none';
+      return;
+    }
+    el.style.display = '';
+    el.style.transform = `translate(${sx.toFixed(1)}px, ${sy.toFixed(1)}px) translate(-50%, -100%)`;
+    el.style.zIndex = i === target ? '2000' : String(1000 - j); // nearest on top
+  });
+}
+map.on('render', placeLabels);
+
 /* ---------------------------------- QC actions ---------------------------------- */
 
 function saveLog() {
   lsSet(LS_LOG, log);
+  rated = new Map(log.map((e) => [e.idx, e.verdict]));
+  chooseLabels();
   refreshMarks();
   renderPanel();
 }
@@ -410,7 +480,7 @@ function spotCheck() {
 
 function endSpot() {
   spot = -1;
-  pinEl.classList.remove('spot');
+  chooseLabels();
   renderPanel();
 }
 
@@ -541,6 +611,11 @@ function action(k: string) {
       break;
     case 'r': st.orbit = 0; break;
     case 'h': document.body.classList.toggle('hide-help'); break;
+    case 'l':
+      showLabels = !showLabels;
+      chooseLabels();
+      toast(showLabels ? 'Building numbers on' : 'Building numbers off');
+      break;
     case '=': case '+': st.zoom = Math.min(20.5, st.zoom + 0.5); break;
     case '-': case '_': st.zoom = Math.max(14, st.zoom - 0.5); break;
     case '[': st.pitch = Math.max(0, st.pitch - 5); break;
@@ -670,6 +745,7 @@ function frame(now: number) {
   if (now - lastTarget > 120) {
     lastTarget = now;
     pickTarget();
+    chooseLabels();
     applyVisibility();
   }
   if (now - lastSave > 1000) {
@@ -685,4 +761,4 @@ requestAnimationFrame(frame);
 loadTown().catch((err) => {
   loading.textContent = `Could not load the town model: ${err}`;
 });
-(window as unknown as { __drive: unknown }).__drive = { st, keys, spotCheck, summary };
+(window as unknown as { __drive: unknown }).__drive = { st, keys, spotCheck, summary, getTown: () => town, setTarget };

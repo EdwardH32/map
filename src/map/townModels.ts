@@ -7,22 +7,89 @@ import type { TownIndexEntry } from './townIndex';
 
 type Theme = 'night' | 'day';
 
-const PALETTE: Record<Theme, { wall: string; flatRoof: string; roofs: string[]; edge: string; edgeOpacity: number }> = {
+interface Palette {
+  /** house siding colours, one picked per building */
+  walls: string[];
+  /** larger / commercial buildings */
+  wallCommercial: string;
+  glass: string;
+  /** lit windows at night (emissive) */
+  lit: string;
+  flatRoof: string;
+  roofs: string[];
+  edge: string;
+  edgeOpacity: number;
+}
+
+const PALETTE: Record<Theme, Palette> = {
   day: {
-    wall: '#f4f1ea',
-    flatRoof: '#d7dbe1',
-    roofs: ['#8f98a6', '#7d8590', '#a2846f', '#b0766a', '#6f7a8a', '#9b9182'],
-    edge: '#6b7280',
-    edgeOpacity: 0.55,
+    // New England siding: white, cream, grey, butter, pale blue, blush
+    walls: ['#f6f3ec', '#ece5d3', '#dde3ea', '#f2e6c6', '#d3e0e9', '#efdfd8'],
+    wallCommercial: '#e4e1da',
+    glass: '#7d8ea6',
+    lit: '#000000',
+    flatRoof: '#d3d7dd',
+    roofs: ['#6f7b8c', '#5a6472', '#b0634e', '#8c6a55', '#5f7b6c', '#77869e'],
+    edge: '#5b6270',
+    edgeOpacity: 0.5,
   },
   night: {
-    wall: '#46516d',
-    flatRoof: '#3a445e',
-    roofs: ['#2c3448', '#333a4c', '#4a3d3a', '#57403c', '#2f3b55', '#3f3c44'],
+    walls: ['#4b5674', '#46506a', '#525c77', '#4f566b', '#465673', '#545a70'],
+    wallCommercial: '#434d66',
+    glass: '#232a3b',
+    lit: '#ffc66b',
+    flatRoof: '#39425a',
+    roofs: ['#3a4459', '#30384a', '#5c413b', '#514339', '#364a4a', '#424c64'],
     edge: '#10141e',
     edgeOpacity: 0.85,
   },
 };
+
+/** Walls: per-building siding colour, windows laid out per floor (some lit at night), darker near the ground. */
+const WALL_VERT = ['#include <common>', '#include <common>\nattribute vec4 wall;\nvarying vec4 vWall;', '#include <begin_vertex>', '#include <begin_vertex>\nvWall = wall;'];
+const WALL_FRAG_HEAD = `#include <common>
+varying vec4 vWall;
+uniform vec3 uWallPal[6];
+uniform vec3 uWallCom;
+uniform vec3 uGlass;
+uniform vec3 uLit;
+uniform float uNight;
+float hash12(vec2 p) { vec3 p3 = fract(vec3(p.xyx) * .1031); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.x + p3.y) * p3.z); }`;
+const WALL_FRAG_COLOR = `#include <color_fragment>
+float wSeed = fract(vWall.w);
+// The seed is the same at every vertex but interpolation jitters its last bits: round it before hashing.
+float wKey = floor(wSeed * 997.0 + 0.5);
+bool wHouse = vWall.w >= 2.0;
+float wu = vWall.x, wv = vWall.y, wTop = vWall.z;
+vec3 wBase = wHouse ? uWallPal[int(floor(wSeed * 6.0))] : uWallCom;
+float floorH = wHouse ? 2.8 : 3.6;
+float bayW = wHouse ? 3.0 : 2.3;
+float fx = fract(wu / bayW), fy = fract(wv / floorH);
+vec2 cell = vec2(floor(wu / bayW), floor(wv / floorH));
+float px = max(fwidth(wu), fwidth(wv));
+float detail = 1.0 - smoothstep(0.18, 0.5, px); // fade windows out where they'd shimmer
+float mx = wHouse ? 0.3 : 0.1;
+float win = step(mx, fx) * step(fx, 1.0 - mx) * step(wHouse ? 0.32 : 0.26, fy) * step(fy, wHouse ? 0.74 : 0.84);
+win *= step(0.9, wv) * step(wv, wTop - 0.45);
+if (wHouse) win *= step(0.2, hash12(cell + vec2(wKey * 0.917, wKey * 0.533)));
+win *= detail;
+float lit = uNight * step(0.6, hash12(vec2(cell.x * 1.7 + wKey * 0.37, cell.y + 3.0 + wKey * 0.11)));
+vec3 wCol = wBase;
+wCol *= mix(0.72, 1.0, smoothstep(0.0, 1.8, wv));
+wCol *= 1.0 - 0.16 * step(wTop - 0.3, wv) * step(0.2, wTop);
+wCol = mix(wCol, uGlass, win);
+diffuseColor.rgb = wCol;`;
+const WALL_FRAG_EMISSIVE = `#include <emissivemap_fragment>
+totalEmissiveRadiance += uLit * win * lit;`;
+
+/** Roofs: thin shingle courses on pitched roofs (contours of height run parallel to the eaves). */
+const ROOF_VERT = ['#include <common>', '#include <common>\nvarying float vZ;\nvarying float vNz;', '#include <begin_vertex>', '#include <begin_vertex>\nvZ = position.z;\nvNz = normal.z;'];
+const ROOF_FRAG_HEAD = '#include <common>\nvarying float vZ;\nvarying float vNz;';
+const ROOF_FRAG_COLOR = `#include <color_fragment>
+float pitched = 1.0 - step(0.985, abs(vNz));
+float rDet = 1.0 - smoothstep(0.05, 0.14, fwidth(vZ));
+float course = 1.0 - step(0.16, fract(vZ / 0.24));
+diffuseColor.rgb *= 1.0 - 0.13 * pitched * rDet * course;`;
 
 const C = 2 * Math.PI * 6378137; // web-mercator world size in metres
 const CHUNK = 1200; // metres per render chunk (frustum culling unit)
@@ -41,13 +108,15 @@ interface Chunk {
 interface Builder {
   wallPos: number[];
   wallNrm: number[];
+  /** per wall vertex: u along the wall (m), height (m), wall top here (m), seed + 2·isHouse */
+  wallAttr: number[];
   roofPos: number[];
   roofNrm: number[];
   roofPal: number[];
   edge: number[];
 }
 
-const newBuilder = (): Builder => ({ wallPos: [], wallNrm: [], roofPos: [], roofNrm: [], roofPal: [], edge: [] });
+const newBuilder = (): Builder => ({ wallPos: [], wallNrm: [], wallAttr: [], roofPos: [], roofNrm: [], roofPal: [], edge: [] });
 
 export const ROOF_NAMES = ['flat', 'gable', 'hip', 'cross-gable'] as const;
 
@@ -73,6 +142,8 @@ function parse(buf: ArrayBuffer): { chunks: Map<string, Builder>; info: Building
     throw new Error('Not a town model file');
   }
   const count = dv.getUint32(4, true);
+  // true metres per web-mercator metre at the model's latitude (for window spacing)
+  const sc = Math.cos(2 * Math.atan(Math.exp(dv.getFloat64(16, true) / 6378137)) - Math.PI / 2);
   let o = 4 + 4 + 16;
   const chunks = new Map<string, Builder>();
 
@@ -147,8 +218,11 @@ function parse(buf: ArrayBuffer): { chunks: Map<string, Builder>; info: Building
     info.ringOff[b + 1] = info.ringOff[b] + outer.length;
 
     // Walls: one quad per ring edge, from the ground to the roof line.
+    const wSeed = (Math.imul(b + 7, 2246822519) >>> 0) / 4294967296;
+    const wTag = Math.min(wSeed, 0.999) + ((flags & 1) !== 0 ? 2 : 0);
     for (const r of rings) {
       const n = r.length;
+      let uAcc = 0;
       for (let i = 0; i < n; i++) {
         const a = r[i];
         const c = r[(i + 1) % n];
@@ -163,6 +237,12 @@ function parse(buf: ArrayBuffer): { chunks: Map<string, Builder>; info: Building
         ];
         B.wallPos.push(...p);
         for (let k = 0; k < 6; k++) B.wallNrm.push(nx, ny, 0);
+        const ua = uAcc, uc = uAcc + len * sc;
+        uAcc = uc;
+        B.wallAttr.push(
+          ua, 0, vz[a], wTag, uc, 0, vz[c], wTag, uc, vz[c], vz[c], wTag,
+          ua, 0, vz[a], wTag, uc, vz[c], vz[c], wTag, ua, vz[a], vz[a], wTag,
+        );
         // Outline: roof line along the top of every wall.
         B.edge.push(vx[a], vy[a], vz[a], vx[c], vy[c], vz[c]);
         // Outline: vertical corner where the wall turns sharply.
@@ -248,13 +328,34 @@ export class TownModel {
   private model = new THREE.Matrix4();
   private theme: Theme;
   readonly info: BuildingInfo;
+  /** clip-space matrix for model-local coordinates from the last frame drawn (for screen-space labels) */
+  readonly lastMVP = new THREE.Matrix4();
+  private uniforms = {
+    uWallPal: { value: Array.from({ length: 6 }, () => new THREE.Color()) },
+    uWallCom: { value: new THREE.Color() },
+    uGlass: { value: new THREE.Color() },
+    uLit: { value: new THREE.Color() },
+    uNight: { value: 0 },
+  };
 
   constructor(entry: TownIndexEntry, buf: ArrayBuffer, theme: Theme) {
     this.entry = entry;
     this.theme = theme;
     const grad = toonGradient();
     this.wallMat = new THREE.MeshToonMaterial({ gradientMap: grad, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 });
+    this.wallMat.onBeforeCompile = (sh) => {
+      Object.assign(sh.uniforms, this.uniforms);
+      sh.vertexShader = sh.vertexShader.replace(WALL_VERT[0], WALL_VERT[1]).replace(WALL_VERT[2], WALL_VERT[3]);
+      sh.fragmentShader = sh.fragmentShader
+        .replace('#include <common>', WALL_FRAG_HEAD)
+        .replace('#include <color_fragment>', WALL_FRAG_COLOR)
+        .replace('#include <emissivemap_fragment>', WALL_FRAG_EMISSIVE);
+    };
     this.roofMat = new THREE.MeshToonMaterial({ gradientMap: grad, vertexColors: true, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 });
+    this.roofMat.onBeforeCompile = (sh) => {
+      sh.vertexShader = sh.vertexShader.replace(ROOF_VERT[0], ROOF_VERT[1]).replace(ROOF_VERT[2], ROOF_VERT[3]);
+      sh.fragmentShader = sh.fragmentShader.replace('#include <common>', ROOF_FRAG_HEAD).replace('#include <color_fragment>', ROOF_FRAG_COLOR);
+    };
     this.edgeMat = new THREE.LineBasicMaterial({ transparent: true });
 
     const parsed = parse(buf);
@@ -263,6 +364,7 @@ export class TownModel {
       const wg = new THREE.BufferGeometry();
       wg.setAttribute('position', new THREE.Float32BufferAttribute(B.wallPos, 3));
       wg.setAttribute('normal', new THREE.Float32BufferAttribute(B.wallNrm, 3));
+      wg.setAttribute('wall', new THREE.Float32BufferAttribute(B.wallAttr, 4));
       const rg = new THREE.BufferGeometry();
       rg.setAttribute('position', new THREE.Float32BufferAttribute(B.roofPos, 3));
       rg.setAttribute('normal', new THREE.Float32BufferAttribute(B.roofNrm, 3));
@@ -299,7 +401,11 @@ export class TownModel {
     if (theme === this.theme && !force) return;
     this.theme = theme;
     const p = PALETTE[theme];
-    this.wallMat.color.set(p.wall);
+    p.walls.forEach((c, i) => this.uniforms.uWallPal.value[i].set(c));
+    this.uniforms.uWallCom.value.set(p.wallCommercial);
+    this.uniforms.uGlass.value.set(p.glass);
+    this.uniforms.uLit.value.set(p.lit);
+    this.uniforms.uNight.value = theme === 'night' ? 1 : 0;
     this.edgeMat.color.set(p.edge);
     this.edgeMat.opacity = p.edgeOpacity;
     const roofCols = p.roofs.map((c) => new THREE.Color(c));
@@ -337,6 +443,7 @@ export class TownModel {
         const mvp = new THREE.Matrix4().fromArray(args.defaultProjectionData.mainMatrix as unknown as number[]);
         this.camera.projectionMatrix = mvp.multiply(this.model);
         this.camera.projectionMatrixInverse.copy(this.camera.projectionMatrix).invert();
+        this.lastMVP.copy(this.camera.projectionMatrix);
         renderer.resetState();
         renderer.render(this.scene, this.camera);
       },
