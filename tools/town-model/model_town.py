@@ -111,6 +111,88 @@ def fetch_footprints(area: Polygon, cache: str) -> list[dict]:
     return out
 
 
+def fetch_addresses(area: Polygon, cache: str) -> list[dict]:
+    """Address points (house number + street) from Overture's addresses theme."""
+    if os.path.exists(cache):
+        return json.load(open(cache))
+    log('downloading address points from Overture')
+    t = overture('theme=addresses/type=address').to_table(
+        columns=['geometry', 'number', 'street', 'unit', 'postcode'], filter=bbox_filter(*area.bounds))
+    out = []
+    for r in t.to_pylist():
+        if not r.get('number') or not r.get('street'):
+            continue
+        p = shapely.from_wkb(r['geometry'])
+        out.append({'x': p.x, 'y': p.y, 'number': str(r['number']).strip(), 'street': r['street'].strip(),
+                    'postcode': r.get('postcode')})
+    json.dump(out, open(cache, 'w'))
+    return out
+
+
+STREET_ABBR = {
+    'Road': 'Rd', 'Street': 'St', 'Avenue': 'Ave', 'Lane': 'Ln', 'Drive': 'Dr', 'Court': 'Ct', 'Place': 'Pl',
+    'Terrace': 'Ter', 'Boulevard': 'Blvd', 'Circle': 'Cir', 'Highway': 'Hwy', 'Turnpike': 'Tpke', 'Parkway': 'Pkwy',
+    'Extension': 'Ext', 'Square': 'Sq', 'Trail': 'Trl', 'Way': 'Way', 'Hill': 'Hl', 'Point': 'Pt', 'North': 'N',
+    'South': 'S', 'East': 'E', 'West': 'W',
+}
+
+
+def short_street(name: str) -> str:
+    words = name.split()
+    compass = ('North', 'South', 'East', 'West')
+    # abbreviate the street type (last word, or the one before a trailing compass word) and compass words
+    last = len(words) - 2 if len(words) > 2 and words[-1] in compass else len(words) - 1
+    return ' '.join(STREET_ABBR.get(w, w) if (i in (last, len(words) - 1) or w in compass) else w
+                    for i, w in enumerate(words))
+
+
+def assign_addresses(polys3857: list, addrs: list[dict]) -> tuple[list, list]:
+    """Give each building the address points that sit on it (or just in front of it).
+
+    Points inside a footprint win. Points on a tiny outbuilding go to a real building next to it, and points
+    that miss every footprint (parcel centroids, driveway points) go to the nearest building within 25 m.
+    Returns (label per building or '', postcode per building or '').
+    """
+    tree = shapely.STRtree(polys3857)
+    area = np.array([p.area * SC * SC for p in polys3857])
+    got: list[list] = [[] for _ in polys3857]
+    xs, ys = TO_3857.transform(np.array([a['x'] for a in addrs]), np.array([a['y'] for a in addrs]))
+    pts = list(shapely.points(xs, ys))
+    inside_a, inside_b = tree.query(pts, predicate='within')
+    owner = {}
+    for ai, bi in zip(inside_a, inside_b):
+        if ai not in owner or area[bi] > area[owner[ai]]:
+            owner[ai] = bi
+    for ai, pt in enumerate(pts):
+        bi = owner.get(ai)
+        if bi is None or area[bi] < 45:
+            near = tree.query(pt, predicate='dwithin', distance=(20 if bi is not None else 25) / SC)
+            near = [j for j in near if area[j] >= 45] or ([bi] if bi is not None else list(near))
+            if near:
+                bi = min(near, key=lambda j: polys3857[j].distance(pt))
+        if bi is not None:
+            got[bi].append(addrs[ai])
+    labels, postcodes = [], []
+    for lst in got:
+        if not lst:
+            labels.append('')
+            postcodes.append('')
+            continue
+        by_street: dict[str, set] = {}
+        for a in lst:
+            by_street.setdefault(a['street'], set()).add(a['number'])
+        street, nums = max(by_street.items(), key=lambda kv: len(kv[1]))
+        key = lambda n: (int(''.join(c for c in n if c.isdigit()) or 0), n)
+        nums = sorted(nums, key=key)
+        num = nums[0] if len(nums) == 1 else f'{nums[0]}–{nums[-1]}'
+        label = f'{num} {short_street(street)}'
+        if len(by_street) > 1:
+            label += f' +{len(by_street) - 1}'
+        labels.append(label)
+        postcodes.append(next((a['postcode'] for a in lst if a.get('postcode')), '') or '')
+    return labels, postcodes
+
+
 # --------------------------------------------------------------------------------------
 # 2. LiDAR: walk the EPT octree, stream LAZ tiles, keep only what we need
 # --------------------------------------------------------------------------------------
@@ -477,7 +559,7 @@ def main():
         return float(np.median(cells)) if len(cells) else None
 
     origin = tuple(np.round(np.array(town3857.centroid.coords[0])))
-    items, srcs, kinds = [], {}, {}
+    items, srcs, kinds, kept = [], {}, {}, []
     t0 = time.time()
     for i, (f, poly) in enumerate(zip(fps, polys)):
         pts = None
@@ -500,6 +582,7 @@ def main():
             continue
         flags = (1 if house else 0) | (2 if m['src'] == 'lidar' else 0)
         items.append((m['kind'], flags, xy, z, rings, tris))
+        kept.append(i)
         srcs[m['src']] = srcs.get(m['src'], 0) + 1
         kinds[m['kind']] = kinds.get(m['kind'], 0) + 1
         if (i + 1) % 5000 == 0:
@@ -507,6 +590,14 @@ def main():
 
     out_bin = os.path.join(a.out, f'{slug}.bin')
     write_bin(out_bin, origin, items)
+
+    # Street addresses, aligned with the buildings as written (index i in the .bin = entry i here).
+    addrs = fetch_addresses(area, os.path.join(work, 'addresses.json'))
+    labels, postcodes = assign_addresses([polys[i] for i in kept], addrs)
+    pcs = sorted({p for p in postcodes if p})
+    json.dump({'labels': labels, 'postcodes': pcs, 'pc': [pcs.index(p) if p else -1 for p in postcodes]},
+              open(os.path.join(a.out, f'{slug}.addr.json'), 'w'), separators=(',', ':'), ensure_ascii=False)
+    log(f'  addresses: {len(addrs)} points, {sum(1 for l in labels if l)} of {len(labels)} buildings addressed')
     index = {
         'slug': slug,
         'name': f'{a.town}, {a.region.split("-")[-1]}',
@@ -515,8 +606,10 @@ def main():
         'town': mapping(shapely.simplify(town, 0.0002)),
         'bounds': list(area.bounds),
         'buildings': len(items),
+        'addresses': f'{slug}.addr.json',
         'sources': {'footprints': f'Overture Maps {OVERTURE_RELEASE} (OpenStreetMap et al.)',
-                    'heights': f'USGS 3DEP LiDAR {a.lidar}'},
+                    'heights': f'USGS 3DEP LiDAR {a.lidar}',
+                    'addresses': f'Overture Maps {OVERTURE_RELEASE} addresses theme'},
     }
     json.dump(index, open(os.path.join(a.out, f'{slug}.json'), 'w'))
     # The app reads index.json to know which towns have detailed models.

@@ -125,3 +125,7 @@ button { font: inherit; color: inherit; }
   #panel { top: 56px; left: 12px; right: 12px; width: auto; padding: 10px 12px; gap: 8px; font-size: 12px; }
   .qc-pin-label { font-size: 11px; }
 }
+
+#panel .tgt .addr { font-size: 17px; font-weight: 700; line-height: 1.2; }
+#panel .tgt .meta { font-size: 13px; color: #c9d1e3; margin-top: 3px; }
+#panel .tgt .meta b { color: #ff7af5; }

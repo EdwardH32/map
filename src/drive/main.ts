@@ -61,6 +61,7 @@ interface QCEntry {
   lidar: boolean;
   verdict: Verdict;
   sample: 'random' | 'driveby';
+  address?: string;
 }
 
 const LS_POS = 'drive-pos';
@@ -102,6 +103,14 @@ const st = {
 const keys = new Set<string>();
 let log: QCEntry[] = lsGet<QCEntry[]>(LS_LOG, []);
 let town: TownModel | null = null;
+/** street address per building ('' = none on record), from the model's .addr.json sidecar */
+let addr: { labels: string[]; postcodes: string[]; pc: number[] } | null = null;
+const addressOf = (i: number) => (i >= 0 && addr?.labels[i]) || '';
+const fullAddress = (i: number) => {
+  const a = addressOf(i);
+  const pc = addr && addr.pc[i] >= 0 ? addr.postcodes[addr.pc[i]] : '';
+  return a ? `${a}${pc ? `, CT ${pc}` : ''}` : '';
+};
 let entry: TownIndexEntry | null = null;
 let spot = -1; // building index under random spot-check, -1 = free driving
 let target = -1; // building currently highlighted
@@ -184,7 +193,11 @@ async function loadTown() {
     return;
   }
   loading.textContent = `Loading ${entry.name} (${entry.buildings.toLocaleString()} buildings)…`;
+  const addrReq = entry.addresses
+    ? fetch(`${import.meta.env.BASE_URL}models/${entry.addresses}`).then((r) => (r.ok ? r.json() : null)).catch(() => null)
+    : Promise.resolve(null);
   town = await loadTownModel(entry, st.dark ? 'night' : 'day');
+  addr = await addrReq;
   const I = town.info;
   const [ox, oy] = entry.origin3857;
   const pool: number[] = [];
@@ -324,6 +337,7 @@ function chooseLabels() {
       const d = Math.hypot(dx, dy);
       if (d > range) continue;
       if (look !== null && d > 15 && (dx * Math.sin(look) + dy * Math.cos(look)) / d < -0.2) continue;
+      if (!addressOf(i) && !rated.has(i)) continue; // sheds and garages: no address, no label
       cand.push([d, i]);
     }
     cand.sort((a, b) => a[0] - b[0]);
@@ -346,7 +360,8 @@ function chooseLabels() {
     const v = rated.get(i);
     const isTarget = i === target;
     el.className = `bnum${isTarget ? (i === spot ? ' spot' : ' target') : ''}${v ? (v === 'good' ? ' good' : ' bad') : ''}`;
-    el.textContent = `${v ? (v === 'good' ? '✓ ' : '✗ ') : ''}#${i}${isTarget ? ` · ${describe(i)}` : ''}`;
+    const name = addressOf(i) || `#${i}`;
+    el.textContent = `${v ? (v === 'good' ? '✓ ' : '✗ ') : ''}${name}${isTarget ? ` · ${describe(i)}` : ''}`;
   });
   placeLabels();
 }
@@ -429,9 +444,10 @@ function rate(verdict: Verdict) {
     lidar: (I.flags[i] & 2) !== 0,
     verdict,
     sample,
+    address: fullAddress(i) || undefined,
   });
   saveLog();
-  toast(`#${i}: ${VERDICT_LABEL[verdict]}`);
+  toast(`${addressOf(i) || `#${i}`}: ${VERDICT_LABEL[verdict]}`);
   if (sample === 'random') spotCheck();
 }
 
@@ -562,7 +578,13 @@ function toast(msg: string) {
 function renderPanel() {
   const s = summary();
   const pct = (v: number) => `${(v * 100).toFixed(1)}%`;
-  const tgt = target >= 0 ? `<div class="tgt"><b>#${target}</b> ${describe(target)}</div>` : '<div class="tgt dim">No building targeted</div>';
+  const esc = (t: string) => t.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+  const where = target >= 0 ? fullAddress(target) : '';
+  const tgt =
+    target >= 0
+      ? `<div class="tgt"><div class="addr">${where ? esc(where) : '<span class="dim">No address on record</span>'}</div>
+         <div class="meta"><b>#${target}</b> ${describe(target)}</div></div>`
+      : '<div class="tgt dim">No building targeted</div>';
   panel.innerHTML = `
     <div class="ph">${spot >= 0 ? '<span class="badge">SPOT CHECK</span>' : 'Free drive'}
       <button class="chip spot-btn" data-k="n"><kbd>N</kbd> ${spot >= 0 ? 'skip' : 'random spot check'}</button></div>

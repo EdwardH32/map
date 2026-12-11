@@ -10,6 +10,8 @@ export interface TownIndexEntry {
   /** Simplified town polygon (lon/lat): while it's on screen the generic buildings are hidden. */
   town: { type: 'Polygon'; coordinates: number[][][] };
   buildings: number;
+  /** optional sidecar with a street address per building (same order as the model) */
+  addresses?: string;
 }
 
 export async function loadTownIndex(): Promise<TownIndexEntry[]> {
