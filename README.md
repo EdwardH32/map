@@ -71,7 +71,7 @@ npm run build
 
 Everywhere else gets generic OSM boxes. A town listed in `public/models/index.json` gets a full model instead:
 every building with its real LiDAR height and a fitted roof (flat, gable, cross-gable or hip). It is drawn by
-three.js in the same cartoon style. Fairfield, CT ships in the repo. The model loads only once you zoom in near the town.
+three.js in a clean Google-Maps-style look (matte massing, soft shading). Fairfield, CT ships in the repo. The model loads only once you zoom in near the town.
 
 To build another town (US only for now, because it uses USGS 3DEP LiDAR), first find the LiDAR project name
 that covers it. It is the folder name in the `usgs-lidar-public` S3 bucket, for example `CT_Statewide_B1_2016`.

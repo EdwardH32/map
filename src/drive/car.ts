@@ -30,7 +30,7 @@ export class CarLayer {
   constructor() {
     const grad = toonGradient();
     const toon = (color: string) => new THREE.MeshToonMaterial({ color, gradientMap: grad });
-    const edgeMat = new THREE.LineBasicMaterial({ color: '#0b0e15', transparent: true, opacity: 0.7 });
+    const edgeMat = new THREE.LineBasicMaterial({ color: '#0b0e15', transparent: true, opacity: 0.35 });
     const car = new THREE.Group();
     // Local frame: x = right, y = forward, z = up, metres.
     const box = (w: number, l: number, h: number, x: number, y: number, z: number, color: string, edges = true) => {
@@ -45,9 +45,9 @@ export class CarLayer {
       }
       return m;
     };
-    box(1.9, 4.4, 0.75, 0, 0, 0.35, '#ff9e1b'); // body
+    box(1.9, 4.4, 0.75, 0, 0, 0.35, '#4285f4'); // body (Google blue)
     box(1.62, 2.2, 0.58, 0, -0.25, 1.1, '#22344a'); // glasshouse
-    box(1.66, 1.9, 0.08, 0, -0.3, 1.68, '#f4f1ea'); // roof
+    box(1.66, 1.9, 0.08, 0, -0.3, 1.68, '#e8eaed'); // roof
     box(0.42, 0.06, 0.16, -0.62, 2.2, 0.8, '#fff6c2', false); // headlights
     box(0.42, 0.06, 0.16, 0.62, 2.2, 0.8, '#fff6c2', false);
     box(0.42, 0.06, 0.14, -0.62, -2.23, 0.82, '#ff3b3b', false); // taillights

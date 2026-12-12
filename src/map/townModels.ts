@@ -1,5 +1,5 @@
 // Detailed 3D town models (built by tools/town-model) rendered with three.js inside MapLibre.
-// Cartoon look: toon-shaded walls, coloured pitched roofs, dark outlines on every edge.
+// Google-Maps-style look: clean matte massing, soft directional shading, no textures or outlines.
 import * as THREE from 'three';
 import type { CustomLayerInterface, CustomRenderMethodInput, Map as MLMap } from 'maplibre-gl';
 
@@ -8,88 +8,54 @@ import type { TownIndexEntry } from './townIndex';
 type Theme = 'night' | 'day';
 
 interface Palette {
-  /** house siding colours, one picked per building */
-  walls: string[];
-  /** larger / commercial buildings */
+  wall: string;
   wallCommercial: string;
-  glass: string;
-  /** lit windows at night (emissive) */
-  lit: string;
-  flatRoof: string;
+  /** pitched roofs, a few close tones so neighbours read apart */
   roofs: string[];
+  flatRoof: string;
+  /** faint rim along roof edges and corners */
   edge: string;
   edgeOpacity: number;
+  ambient: number;
+  sun: number;
 }
 
 const PALETTE: Record<Theme, Palette> = {
-  day: {
-    // New England siding: white, cream, grey, butter, pale blue, blush
-    walls: ['#f6f3ec', '#ece5d3', '#dde3ea', '#f2e6c6', '#d3e0e9', '#efdfd8'],
-    wallCommercial: '#e4e1da',
-    glass: '#7d8ea6',
-    lit: '#000000',
-    flatRoof: '#d3d7dd',
-    roofs: ['#6f7b8c', '#5a6472', '#b0634e', '#8c6a55', '#5f7b6c', '#77869e'],
-    edge: '#5b6270',
-    edgeOpacity: 0.5,
-  },
   night: {
-    walls: ['#4b5674', '#46506a', '#525c77', '#4f566b', '#465673', '#545a70'],
-    wallCommercial: '#434d66',
-    glass: '#232a3b',
-    lit: '#ffc66b',
-    flatRoof: '#39425a',
-    roofs: ['#3a4459', '#30384a', '#5c413b', '#514339', '#364a4a', '#424c64'],
-    edge: '#10141e',
-    edgeOpacity: 0.85,
+    wall: '#3b4352',
+    wallCommercial: '#363e4c',
+    roofs: ['#4f5869', '#4b5465', '#535c6d', '#4d5667', '#515a6b', '#495263'],
+    flatRoof: '#465061',
+    edge: '#6b7588',
+    edgeOpacity: 0.18,
+    ambient: 1.9,
+    sun: 1.5,
+  },
+  day: {
+    wall: '#dfe2e7',
+    wallCommercial: '#d8dce2',
+    roofs: ['#f1f3f5', '#eceff2', '#f4f5f7', '#eef0f3', '#f0f2f4', '#e9ecef'],
+    flatRoof: '#eceef1',
+    edge: '#b9bfc8',
+    edgeOpacity: 0.25,
+    ambient: 2.1,
+    sun: 1.3,
   },
 };
 
-/** Walls: per-building siding colour, windows laid out per floor (some lit at night), darker near the ground. */
+/** Walls: one matte colour with a tiny per-building tint, a little darker near the ground. */
 const WALL_VERT = ['#include <common>', '#include <common>\nattribute vec4 wall;\nvarying vec4 vWall;', '#include <begin_vertex>', '#include <begin_vertex>\nvWall = wall;'];
 const WALL_FRAG_HEAD = `#include <common>
 varying vec4 vWall;
-uniform vec3 uWallPal[6];
-uniform vec3 uWallCom;
-uniform vec3 uGlass;
-uniform vec3 uLit;
-uniform float uNight;
-float hash12(vec2 p) { vec3 p3 = fract(vec3(p.xyx) * .1031); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.x + p3.y) * p3.z); }`;
+uniform vec3 uWall;
+uniform vec3 uWallCom;`;
 const WALL_FRAG_COLOR = `#include <color_fragment>
-float wSeed = fract(vWall.w);
-// The seed is the same at every vertex but interpolation jitters its last bits: round it before hashing.
-float wKey = floor(wSeed * 997.0 + 0.5);
+// The seed is the same at every vertex but interpolation jitters its last bits: round it first.
+float wKey = floor(fract(vWall.w) * 997.0 + 0.5);
 bool wHouse = vWall.w >= 2.0;
-float wu = vWall.x, wv = vWall.y, wTop = vWall.z;
-vec3 wBase = wHouse ? uWallPal[int(floor(wSeed * 6.0))] : uWallCom;
-float floorH = wHouse ? 2.8 : 3.6;
-float bayW = wHouse ? 3.0 : 2.3;
-float fx = fract(wu / bayW), fy = fract(wv / floorH);
-vec2 cell = vec2(floor(wu / bayW), floor(wv / floorH));
-float px = max(fwidth(wu), fwidth(wv));
-float detail = 1.0 - smoothstep(0.18, 0.5, px); // fade windows out where they'd shimmer
-float mx = wHouse ? 0.3 : 0.1;
-float win = step(mx, fx) * step(fx, 1.0 - mx) * step(wHouse ? 0.32 : 0.26, fy) * step(fy, wHouse ? 0.74 : 0.84);
-win *= step(0.9, wv) * step(wv, wTop - 0.45);
-if (wHouse) win *= step(0.2, hash12(cell + vec2(wKey * 0.917, wKey * 0.533)));
-win *= detail;
-float lit = uNight * step(0.6, hash12(vec2(cell.x * 1.7 + wKey * 0.37, cell.y + 3.0 + wKey * 0.11)));
-vec3 wCol = wBase;
-wCol *= mix(0.72, 1.0, smoothstep(0.0, 1.8, wv));
-wCol *= 1.0 - 0.16 * step(wTop - 0.3, wv) * step(0.2, wTop);
-wCol = mix(wCol, uGlass, win);
+vec3 wCol = (wHouse ? uWall : uWallCom) * (0.96 + 0.08 * fract(wKey * 0.618));
+wCol *= mix(0.8, 1.0, smoothstep(0.0, 4.0, vWall.y));
 diffuseColor.rgb = wCol;`;
-const WALL_FRAG_EMISSIVE = `#include <emissivemap_fragment>
-totalEmissiveRadiance += uLit * win * lit;`;
-
-/** Roofs: thin shingle courses on pitched roofs (contours of height run parallel to the eaves). */
-const ROOF_VERT = ['#include <common>', '#include <common>\nvarying float vZ;\nvarying float vNz;', '#include <begin_vertex>', '#include <begin_vertex>\nvZ = position.z;\nvNz = normal.z;'];
-const ROOF_FRAG_HEAD = '#include <common>\nvarying float vZ;\nvarying float vNz;';
-const ROOF_FRAG_COLOR = `#include <color_fragment>
-float pitched = 1.0 - step(0.985, abs(vNz));
-float rDet = 1.0 - smoothstep(0.05, 0.14, fwidth(vZ));
-float course = 1.0 - step(0.16, fract(vZ / 0.24));
-diffuseColor.rgb *= 1.0 - 0.13 * pitched * rDet * course;`;
 
 const C = 2 * Math.PI * 6378137; // web-mercator world size in metres
 const CHUNK = 1200; // metres per render chunk (frustum culling unit)
@@ -336,21 +302,15 @@ function parse(buf: ArrayBuffer): { chunks: Map<string, Builder>; info: Building
 /* The MapLibre custom layer                                                            */
 /* ------------------------------------------------------------------------------------ */
 
-function toonGradient() {
-  const data = new Uint8Array([90, 90, 90, 255, 170, 170, 170, 255, 255, 255, 255, 255]);
-  const t = new THREE.DataTexture(data, 3, 1, THREE.RGBAFormat);
-  t.minFilter = t.magFilter = THREE.NearestFilter;
-  t.needsUpdate = true;
-  return t;
-}
-
 export class TownModel {
   readonly entry: TownIndexEntry;
   private scene = new THREE.Scene();
   private camera = new THREE.Camera();
   private chunks: Chunk[] = [];
-  private wallMat: THREE.MeshToonMaterial;
-  private roofMat: THREE.MeshToonMaterial;
+  private wallMat: THREE.MeshLambertMaterial;
+  private roofMat: THREE.MeshLambertMaterial;
+  private ambient = new THREE.AmbientLight(0xffffff, 1);
+  private sun = new THREE.DirectionalLight(0xffffff, 1);
   private edgeMat: THREE.LineBasicMaterial;
   private model = new THREE.Matrix4();
   private theme: Theme;
@@ -358,31 +318,20 @@ export class TownModel {
   /** clip-space matrix for model-local coordinates from the last frame drawn (for screen-space labels) */
   readonly lastMVP = new THREE.Matrix4();
   private uniforms = {
-    uWallPal: { value: Array.from({ length: 6 }, () => new THREE.Color()) },
+    uWall: { value: new THREE.Color() },
     uWallCom: { value: new THREE.Color() },
-    uGlass: { value: new THREE.Color() },
-    uLit: { value: new THREE.Color() },
-    uNight: { value: 0 },
   };
 
   constructor(entry: TownIndexEntry, buf: ArrayBuffer, theme: Theme) {
     this.entry = entry;
     this.theme = theme;
-    const grad = toonGradient();
-    this.wallMat = new THREE.MeshToonMaterial({ gradientMap: grad, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 });
+    this.wallMat = new THREE.MeshLambertMaterial({ polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 });
     this.wallMat.onBeforeCompile = (sh) => {
       Object.assign(sh.uniforms, this.uniforms);
       sh.vertexShader = sh.vertexShader.replace(WALL_VERT[0], WALL_VERT[1]).replace(WALL_VERT[2], WALL_VERT[3]);
-      sh.fragmentShader = sh.fragmentShader
-        .replace('#include <common>', WALL_FRAG_HEAD)
-        .replace('#include <color_fragment>', WALL_FRAG_COLOR)
-        .replace('#include <emissivemap_fragment>', WALL_FRAG_EMISSIVE);
+      sh.fragmentShader = sh.fragmentShader.replace('#include <common>', WALL_FRAG_HEAD).replace('#include <color_fragment>', WALL_FRAG_COLOR);
     };
-    this.roofMat = new THREE.MeshToonMaterial({ gradientMap: grad, vertexColors: true, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 });
-    this.roofMat.onBeforeCompile = (sh) => {
-      sh.vertexShader = sh.vertexShader.replace(ROOF_VERT[0], ROOF_VERT[1]).replace(ROOF_VERT[2], ROOF_VERT[3]);
-      sh.fragmentShader = sh.fragmentShader.replace('#include <common>', ROOF_FRAG_HEAD).replace('#include <color_fragment>', ROOF_FRAG_COLOR);
-    };
+    this.roofMat = new THREE.MeshLambertMaterial({ vertexColors: true, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 });
     this.edgeMat = new THREE.LineBasicMaterial({ transparent: true });
 
     const parsed = parse(buf);
@@ -409,10 +358,8 @@ export class TownModel {
       this.chunks.push(chunk);
     }
 
-    this.scene.add(new THREE.AmbientLight(0xffffff, 1.1));
-    const sun = new THREE.DirectionalLight(0xffffff, 1.6);
-    sun.position.set(-0.5, 0.8, 1.1); // from the north-west, high up (east, north, up)
-    this.scene.add(sun);
+    this.sun.position.set(-0.45, 0.7, 1.25); // from the north-west, high up (east, north, up)
+    this.scene.add(this.ambient, this.sun);
 
     // Local frame: x = web-mercator metres east, y = metres north, z = true metres up.
     const [ox, oy] = entry.origin3857;
@@ -428,11 +375,10 @@ export class TownModel {
     if (theme === this.theme && !force) return;
     this.theme = theme;
     const p = PALETTE[theme];
-    p.walls.forEach((c, i) => this.uniforms.uWallPal.value[i].set(c));
+    this.uniforms.uWall.value.set(p.wall);
     this.uniforms.uWallCom.value.set(p.wallCommercial);
-    this.uniforms.uGlass.value.set(p.glass);
-    this.uniforms.uLit.value.set(p.lit);
-    this.uniforms.uNight.value = theme === 'night' ? 1 : 0;
+    this.ambient.intensity = p.ambient;
+    this.sun.intensity = p.sun;
     this.edgeMat.color.set(p.edge);
     this.edgeMat.opacity = p.edgeOpacity;
     const roofCols = p.roofs.map((c) => new THREE.Color(c));

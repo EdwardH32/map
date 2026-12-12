@@ -1,5 +1,5 @@
 // Custom basemap: chunky roads, bold colors, few labels. Built on OpenMapTiles-schema
-// vector tiles (OpenFreeMap by default). Two themes: night (default) and day.
+// vector tiles (OpenFreeMap by default). Themes: night (default), day, and google (Google-Maps-like dark).
 import type {
   DataDrivenPropertyValueSpecification,
   ExpressionSpecification,
@@ -8,7 +8,8 @@ import type {
   StyleSpecification,
 } from 'maplibre-gl';
 
-export type Theme = 'night' | 'day';
+export type Theme = 'night' | 'day' | 'google';
+const isDark = (t: Theme) => t !== 'day';
 
 const TILES = import.meta.env.VITE_VECTOR_TILES || 'https://tiles.openfreemap.org/planet';
 /** Local GeoJSON basemap (folder with transportation.geojson + water.geojson) for sandboxed/offline builds. */
@@ -65,6 +66,41 @@ interface Palette {
 }
 
 const PALETTES: Record<Theme, Palette> = {
+  // Muted blue-grey night map in the spirit of Google Maps' dark mode: thin grey roads, no loud colours.
+  google: {
+    land: '#212836',
+    residential: '#232a38',
+    industrial: '#252c3a',
+    park: '#1d3330',
+    wood: '#1c302d',
+    sand: '#2c2f36',
+    water: '#142037',
+    waterLine: '#1b2b45',
+    building: '#2b3341',
+    buildingLine: '#333c4b',
+    wall: '#3b4352',
+    roof: '#4f5869',
+    shadow: '#10141c',
+    boundary: '#5c6678',
+    rail: '#3a4252',
+    path: '#465063',
+    casing: '#1b212c',
+    bridgeCasing: '#12161e',
+    motorway: '#8a95aa',
+    motorwayCasing: '#2a303b',
+    trunk: '#78839a',
+    primary: '#6b7588',
+    primaryCasing: '#262c37',
+    secondary: '#5f697b',
+    tertiary: '#566072',
+    minor: '#4c5667',
+    service: '#424b5b',
+    label: '#c3c9d3',
+    labelHalo: '#212836',
+    labelMuted: '#8b93a1',
+    waterLabel: '#5f7a9c',
+    shieldText: '#111720',
+  },
   night: {
     land: '#1d2330',
     residential: '#20273a',
@@ -169,12 +205,12 @@ const roadClass: ExpressionSpecification = [
   'service',
 ];
 
-function widthExpr(extra = false): DataDrivenPropertyValueSpecification<number> {
+function widthExpr(extra = false, scale = 1): DataDrivenPropertyValueSpecification<number> {
   const stops: (number | ExpressionSpecification)[] = [];
   ZOOMS.forEach((z, i) => {
     const byClass: unknown[] = ['match', roadClass];
     for (const [cls, w] of Object.entries(WIDTHS)) {
-      byClass.push(cls, w[i] + (extra && w[i] > 0 ? CASING_EXTRA[i] : 0));
+      byClass.push(cls, scale * (w[i] + (extra && w[i] > 0 ? CASING_EXTRA[i] * (scale < 1 ? 0.4 : 1) : 0)));
     }
     byClass.push(0);
     stops.push(z, byClass as ExpressionSpecification);
@@ -202,6 +238,9 @@ function grow(h: ExpressionSpecification): ExpressionSpecification {
 
 export function buildStyle(theme: Theme): StyleSpecification {
   const c = PALETTES[theme];
+  const dark = isDark(theme);
+  /** Google-style maps draw thinner roads than the chunky Waze look. */
+  const roadScale = theme === 'google' ? 0.78 : 1;
 
   const fillColor: ExpressionSpecification = [
     'match', roadClass,
@@ -235,7 +274,7 @@ export function buildStyle(theme: Theme): StyleSpecification {
         'source-layer': 'transportation',
         filter,
         layout: { 'line-cap': 'round', 'line-join': 'round', 'line-sort-key': sortKey },
-        paint: { 'line-color': casingColor(kind === 'bridge'), 'line-width': widthExpr(true), 'line-opacity': tunnelOpacity },
+        paint: { 'line-color': casingColor(kind === 'bridge'), 'line-width': widthExpr(true, roadScale), 'line-opacity': tunnelOpacity },
       },
       {
         id: `${kind}-fill`,
@@ -244,7 +283,7 @@ export function buildStyle(theme: Theme): StyleSpecification {
         'source-layer': 'transportation',
         filter,
         layout: { 'line-cap': 'round', 'line-join': 'round', 'line-sort-key': sortKey },
-        paint: { 'line-color': fillColor, 'line-width': widthExpr(false), 'line-opacity': tunnelOpacity },
+        paint: { 'line-color': fillColor, 'line-width': widthExpr(false, roadScale), 'line-opacity': tunnelOpacity },
       },
     ];
   };
@@ -354,7 +393,7 @@ export function buildStyle(theme: Theme): StyleSpecification {
       filter: ['!=', ['get', 'hide_3d'], true],
       paint: {
         'fill-color': c.shadow,
-        'fill-opacity': ['interpolate', ['linear'], ['zoom'], BUILDINGS_3D_MINZOOM, 0, BUILDINGS_3D_MINZOOM + 1, theme === 'night' ? 0.55 : 0.28],
+        'fill-opacity': ['interpolate', ['linear'], ['zoom'], BUILDINGS_3D_MINZOOM, 0, BUILDINGS_3D_MINZOOM + 1, dark ? 0.55 : 0.28],
         'fill-translate': ['interpolate', ['exponential', 2], ['zoom'], 15, ['literal', [1.5, 1.5]], 18, ['literal', [9, 9]]],
         'fill-translate-anchor': 'viewport',
         'fill-antialias': false,
@@ -411,8 +450,8 @@ export function buildStyle(theme: Theme): StyleSpecification {
       filter: ['match', ['get', 'class'], ['primary', 'secondary', 'tertiary', 'minor', 'trunk'], true, false],
       layout: {
         'text-field': name,
-        'text-font': FONT_BOLD,
-        'text-size': ['interpolate', ['linear'], ['zoom'], 13, 10.5, 18, 15],
+        'text-font': theme === 'google' ? FONT : FONT_BOLD,
+        'text-size': ['interpolate', ['linear'], ['zoom'], 13, 10.5, 18, theme === 'google' ? 14 : 15],
         'symbol-placement': 'line',
         'text-padding': 6,
         'symbol-spacing': 350,
@@ -534,7 +573,7 @@ export function buildStyle(theme: Theme): StyleSpecification {
       version: 8,
       name: `roam-${theme}-local`,
       glyphs: GLYPHS,
-      light: { anchor: 'viewport', color: theme === 'night' ? '#d6e2ff' : '#ffffff', intensity: theme === 'night' ? 0.4 : 0.15, position: [1.15, 300, 40] },
+      light: { anchor: 'viewport', color: dark ? '#d6e2ff' : '#ffffff', intensity: dark ? 0.4 : 0.15, position: [1.15, 300, 40] },
       sources: {
         transportation: { type: 'geojson', data: `${dir}transportation.geojson`, tolerance: 0.5 },
         water: { type: 'geojson', data: `${dir}water.geojson` },
@@ -548,7 +587,7 @@ export function buildStyle(theme: Theme): StyleSpecification {
     name: `roam-${theme}`,
     glyphs: GLYPHS,
     light:
-      theme === 'night'
+      dark
         ? { anchor: 'viewport', color: '#d6e2ff', intensity: 0.4, position: [1.15, 300, 40] }
         : { anchor: 'viewport', color: '#ffffff', intensity: 0.15, position: [1.15, 300, 40] },
     sources: { omt: vectorSource() },

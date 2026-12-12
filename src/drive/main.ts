@@ -3,7 +3,7 @@ import { Map as MLMap, setWorkerUrl, type GeoJSONSource } from 'maplibre-gl';
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import type { Feature, FeatureCollection } from 'geojson';
-import { MAP_STYLE_DAY, MAP_STYLE_NIGHT } from '../config';
+import { MAP_STYLE_NIGHT } from '../config';
 import { buildStyle } from '../map/style';
 import { loadTownIndex, viewOverlapsTown, type TownIndexEntry } from '../map/townIndex';
 import { loadTownModel, ROOF_NAMES, type TownModel } from '../map/townModels';
@@ -98,7 +98,6 @@ const st = {
   topDown: false,
   ghost: false,
   showModel: true,
-  dark: lsGet<{ dark?: boolean }>('settings', {}).dark ?? true,
 };
 const keys = new Set<string>();
 let log: QCEntry[] = lsGet<QCEntry[]>(LS_LOG, []);
@@ -121,10 +120,11 @@ const cellKey = (cx: number, cy: number) => (cx + 4096) * 8192 + (cy + 4096);
 
 /* ------------------------------------- map -------------------------------------- */
 
-const styleFor = (dark: boolean) => (dark ? MAP_STYLE_NIGHT || buildStyle('night') : MAP_STYLE_DAY || buildStyle('day'));
+// Dark only, Google-Maps-style basemap.
+const MAP_STYLE = MAP_STYLE_NIGHT || buildStyle('google');
 const map = new MLMap({
   container: 'map',
-  style: styleFor(st.dark),
+  style: MAP_STYLE,
   center: toLngLat(st.x, st.y),
   zoom: st.zoom,
   pitch: st.pitch,
@@ -147,7 +147,7 @@ function install() {
       id: 'qc-target-line',
       type: 'line',
       source: 'qc-target',
-      paint: { 'line-color': '#ff3df2', 'line-width': 4, 'line-blur': 0.5 },
+      paint: { 'line-color': '#8ab4f8', 'line-width': 3, 'line-blur': 0.5 },
     });
     map.addLayer({
       id: 'qc-marks',
@@ -155,13 +155,12 @@ function install() {
       source: 'qc-marks',
       paint: {
         'circle-radius': 5,
-        'circle-color': ['match', ['get', 'verdict'], 'good', '#3ddc84', '#ff4d4d'],
-        'circle-stroke-color': '#0b0e15',
+        'circle-color': ['match', ['get', 'verdict'], 'good', '#81c995', '#f28b82'],
+        'circle-stroke-color': '#202124',
         'circle-stroke-width': 1.5,
       },
     });
   }
-  town?.setTheme(st.dark ? 'night' : 'day');
   applyVisibility();
   refreshMarks();
   setTarget(target, true);
@@ -196,7 +195,7 @@ async function loadTown() {
   const addrReq = entry.addresses
     ? fetch(`${import.meta.env.BASE_URL}models/${entry.addresses}`).then((r) => (r.ok ? r.json() : null)).catch(() => null)
     : Promise.resolve(null);
-  town = await loadTownModel(entry, st.dark ? 'night' : 'day');
+  town = await loadTownModel(entry, 'night');
   addr = await addrReq;
   const I = town.info;
   const [ox, oy] = entry.origin3857;
@@ -659,10 +658,6 @@ function action(k: string) {
     case 'c': st.topDown = !st.topDown; renderMode(); break;
     case 'v': st.ghost = !st.ghost; toast(st.ghost ? 'Ghost mode: drive through buildings' : 'Collisions on'); renderMode(); break;
     case 'b': st.showModel = !st.showModel; applyVisibility(); toast(st.showModel ? 'LiDAR model' : 'Generic OSM boxes (compare)'); renderMode(); break;
-    case 't':
-      st.dark = !st.dark;
-      map.setStyle(styleFor(st.dark));
-      break;
     case 'r': st.orbit = 0; break;
     case 'h': document.body.classList.toggle('hide-help'); break;
     case 'l':
