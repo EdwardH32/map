@@ -1,5 +1,6 @@
 // Custom basemap: chunky roads, bold colors, few labels. Built on OpenMapTiles-schema
-// vector tiles (OpenFreeMap by default). Themes: night (default), day, and google (Google-Maps-like dark).
+// vector tiles (OpenFreeMap by default). Themes: night (default) and day follow how Waze's own map skins
+// are built (see wazeSkin.ts); google is a Google-Maps-like dark look.
 import type {
   DataDrivenPropertyValueSpecification,
   ExpressionSpecification,
@@ -7,6 +8,8 @@ import type {
   LayerSpecification,
   StyleSpecification,
 } from 'maplibre-gl';
+
+import { SKINS, skinRoadColors, skinWidth } from './wazeSkin';
 
 export type Theme = 'night' | 'day' | 'google';
 const isDark = (t: Theme) => t !== 'day';
@@ -102,25 +105,25 @@ const PALETTES: Record<Theme, Palette> = {
     shieldText: '#111720',
   },
   night: {
-    land: '#1d2330',
-    residential: '#20273a',
-    industrial: '#232838',
-    park: '#1c3530',
-    wood: '#1a332c',
-    sand: '#2b2d33',
-    water: '#13314d',
-    waterLine: '#1a3d5e',
-    building: '#283044',
-    buildingLine: '#323b52',
-    wall: '#424e6b',
-    roof: '#56647f',
+    land: '#272e3a',
+    residential: '#2b3a4d',
+    industrial: '#2e3e53',
+    park: '#256950',
+    wood: '#272e3a',
+    sand: '#2e333d',
+    water: '#24467a',
+    waterLine: '#24467a',
+    building: '#303d4f',
+    buildingLine: '#36455a',
+    wall: '#3d4a5e',
+    roof: '#4d5c73',
     shadow: '#0b0e15',
     boundary: '#55607a',
-    rail: '#3a4357',
-    path: '#3b4559',
-    casing: '#141923',
-    bridgeCasing: '#0c0f15',
-    motorway: '#f39a45',
+    rail: '#455b70',
+    path: '#293e52',
+    casing: '#272e3a',
+    bridgeCasing: '#1b2029',
+    motorway: '#799aba',
     motorwayCasing: '#6b3c12',
     trunk: '#f4b259',
     primary: '#e9c95c',
@@ -129,32 +132,32 @@ const PALETTES: Record<Theme, Palette> = {
     tertiary: '#727e96',
     minor: '#535e75',
     service: '#434c60',
-    label: '#e3e9f5',
-    labelHalo: '#1d2330',
-    labelMuted: '#8d99b3',
-    waterLabel: '#5b8cbd',
-    shieldText: '#1b1208',
+    label: '#cadadc',
+    labelHalo: 'rgba(9, 20, 33, 0.75)',
+    labelMuted: '#b9c5d3',
+    waterLabel: '#80ddff',
+    shieldText: '#0e1a26',
   },
   day: {
-    land: '#f4f0e6',
-    residential: '#efeadf',
-    industrial: '#ebe5dc',
-    park: '#cfe7c1',
-    wood: '#c2deb1',
+    land: '#fafcfa',
+    residential: '#f9f8f4',
+    industrial: '#e1e4e5',
+    park: '#bef2c9',
+    wood: '#fafcfa',
     sand: '#f1e6c8',
-    water: '#a6d2f2',
-    waterLine: '#8dc2ea',
-    building: '#e5dfd2',
-    buildingLine: '#d5cdbd',
+    water: '#9ee4ff',
+    waterLine: '#9ee4ff',
+    building: '#eceeef',
+    buildingLine: '#dfe2e4',
     wall: '#eef0f4',
     roof: '#f7f8fa',
     shadow: '#7d7466',
     boundary: '#a99fb8',
-    rail: '#c9c3b6',
-    path: '#d8d1c2',
-    casing: '#d4ccba',
+    rail: '#d2cecc',
+    path: '#d2d9e1',
+    casing: '#fafcfa',
     bridgeCasing: '#b9b09c',
-    motorway: '#ffad4a',
+    motorway: '#8d949b',
     motorwayCasing: '#d9862b',
     trunk: '#ffc25e',
     primary: '#ffe07a',
@@ -163,11 +166,11 @@ const PALETTES: Record<Theme, Palette> = {
     tertiary: '#ffffff',
     minor: '#ffffff',
     service: '#fbf9f4',
-    label: '#3b3f4a',
-    labelHalo: '#f8f5ee',
-    labelMuted: '#7d8496',
-    waterLabel: '#4a86b8',
-    shieldText: '#3a2306',
+    label: '#565c61',
+    labelHalo: '#ffffff',
+    labelMuted: '#787878',
+    waterLabel: '#1360a7',
+    shieldText: '#ffffff',
   },
 };
 
@@ -260,12 +263,24 @@ export function buildStyle(theme: Theme): StyleSpecification {
     bridge ? c.bridgeCasing : c.casing,
   ];
 
+  // Waze-skin themes: per-class zoom stacks for width and border, strong shade close in, medium further out.
+  const skin = theme === 'google' ? null : skinRoadColors(SKINS[theme], theme === 'night');
+  const skinClass: ExpressionSpecification = ['case', ['==', ['get', 'ramp'], 1], 'ramp', roadClass];
+  const byClass = (cols: Record<string, string>): ExpressionSpecification =>
+    ['match', skinClass, ...Object.entries(cols).flat(), cols.service] as unknown as ExpressionSpecification;
+
   const roadLayers = (kind: 'road' | 'bridge'): LayerSpecification[] => {
     const filter: FilterSpecification =
       kind === 'bridge'
         ? ['all', ROAD_FILTER, ['==', ['get', 'brunnel'], 'bridge']]
         : ['all', ROAD_FILTER, ['!=', ['get', 'brunnel'], 'bridge']];
     const tunnelOpacity: ExpressionSpecification = ['case', ['==', ['get', 'brunnel'], 'tunnel'], 0.45, 1];
+    const casingPaint = skin
+      ? { 'line-color': kind === 'bridge' ? c.bridgeCasing : byClass(skin.stroke), 'line-width': skinWidth(skinClass, true) }
+      : { 'line-color': casingColor(kind === 'bridge'), 'line-width': widthExpr(true, roadScale) };
+    const fillPaint = skin
+      ? { 'line-color': ['step', ['zoom'], byClass(skin.medium), 13.5, byClass(skin.strong)] as ExpressionSpecification, 'line-width': skinWidth(skinClass, false) }
+      : { 'line-color': fillColor, 'line-width': widthExpr(false, roadScale) };
     return [
       {
         id: `${kind}-casing`,
@@ -274,7 +289,7 @@ export function buildStyle(theme: Theme): StyleSpecification {
         'source-layer': 'transportation',
         filter,
         layout: { 'line-cap': 'round', 'line-join': 'round', 'line-sort-key': sortKey },
-        paint: { 'line-color': casingColor(kind === 'bridge'), 'line-width': widthExpr(true, roadScale), 'line-opacity': tunnelOpacity },
+        paint: { ...casingPaint, 'line-opacity': tunnelOpacity },
       },
       {
         id: `${kind}-fill`,
@@ -283,7 +298,7 @@ export function buildStyle(theme: Theme): StyleSpecification {
         'source-layer': 'transportation',
         filter,
         layout: { 'line-cap': 'round', 'line-join': 'round', 'line-sort-key': sortKey },
-        paint: { 'line-color': fillColor, 'line-width': widthExpr(false, roadScale), 'line-opacity': tunnelOpacity },
+        paint: { ...fillPaint, 'line-opacity': tunnelOpacity },
       },
     ];
   };
@@ -306,21 +321,24 @@ export function buildStyle(theme: Theme): StyleSpecification {
         'fill-opacity': ['interpolate', ['linear'], ['zoom'], 8, 0, 11, 1],
       },
     },
-    {
-      id: 'landcover',
-      type: 'fill',
-      source: 'omt',
-      'source-layer': 'landcover',
-      paint: {
-        'fill-color': [
-          'match', ['get', 'class'],
-          ['wood', 'forest'], c.wood,
-          ['sand', 'beach'], c.sand,
-          c.park,
-        ],
-        'fill-opacity': 0.9,
+    // Waze draws no woods or grass, only parks: keep landcover for the google theme only.
+    ...(skin ? [] : [
+      {
+        id: 'landcover',
+        type: 'fill',
+        source: 'omt',
+        'source-layer': 'landcover',
+        paint: {
+          'fill-color': [
+            'match', ['get', 'class'],
+            ['wood', 'forest'], c.wood,
+            ['sand', 'beach'], c.sand,
+            c.park,
+          ],
+          'fill-opacity': 0.9,
+        },
       },
-    },
+    ] as LayerSpecification[]),
     { id: 'park', type: 'fill', source: 'omt', 'source-layer': 'park', paint: { 'fill-color': c.park } },
     { id: 'water', type: 'fill', source: 'omt', 'source-layer': 'water', paint: { 'fill-color': c.water } },
     {
@@ -450,8 +468,8 @@ export function buildStyle(theme: Theme): StyleSpecification {
       filter: ['match', ['get', 'class'], ['primary', 'secondary', 'tertiary', 'minor', 'trunk'], true, false],
       layout: {
         'text-field': name,
-        'text-font': theme === 'google' ? FONT : FONT_BOLD,
-        'text-size': ['interpolate', ['linear'], ['zoom'], 13, 10.5, 18, theme === 'google' ? 14 : 15],
+        'text-font': FONT,
+        'text-size': ['interpolate', ['linear'], ['zoom'], 13, 10.5, 18, 14],
         'symbol-placement': 'line',
         'text-padding': 6,
         'symbol-spacing': 350,
@@ -523,6 +541,8 @@ export function buildStyle(theme: Theme): StyleSpecification {
         'text-field': name,
         'text-font': FONT_BOLD,
         'text-size': ['interpolate', ['linear'], ['zoom'], 8, 11, 14, 16],
+        'text-transform': skin ? 'uppercase' : 'none',
+        'text-letter-spacing': skin ? 0.06 : 0,
       },
       paint: { 'text-color': c.label, 'text-halo-color': c.labelHalo, 'text-halo-width': 2 },
     },

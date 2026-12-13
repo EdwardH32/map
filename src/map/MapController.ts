@@ -1,3 +1,4 @@
+import { darken, SKINS } from './wazeSkin';
 import type { Feature, FeatureCollection } from 'geojson';
 import { AttributionControl, Map as MLMap, Marker, setWorkerUrl, type ExpressionSpecification, type GeoJSONSource } from 'maplibre-gl';
 // MapLibre v6 ships its web worker as a separate file; let Vite emit it and point MapLibre at it.
@@ -152,7 +153,7 @@ export class MapController {
           source: 'routes',
           filter: ['==', ['get', 'active'], true],
           layout: { 'line-cap': 'round', 'line-join': 'round' },
-          paint: { 'line-color': this.dark ? '#0a3d63' : '#1580c8', 'line-width': casing },
+          paint: { 'line-color': this.dark ? darken(0.6, SKINS.night.navigation) : '#1580c8', 'line-width': casing },
         },
         firstSymbol,
       );
@@ -163,7 +164,7 @@ export class MapController {
           source: 'routes',
           filter: ['==', ['get', 'active'], true],
           layout: { 'line-cap': 'round', 'line-join': 'round' },
-          paint: { 'line-color': '#3cc4ff', 'line-width': width },
+          paint: { 'line-color': this.dark ? SKINS.night.navigation : '#3cc4ff', 'line-width': width },
         },
         firstSymbol,
       );

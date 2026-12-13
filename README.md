@@ -4,7 +4,7 @@ Community-powered turn-by-turn navigation, Waze-style. Web app first (installabl
 
 **What works now**
 
-- OpenStreetMap vector map, day/night styles
+- OpenStreetMap vector map, day/night styles modelled on how Waze builds its map skins (`src/map/wazeSkin.ts`)
 - Address/place search with autocomplete and recents
 - Long-press (or right-click) the map to drive anywhere
 - Routing with alternatives, tap to pick
