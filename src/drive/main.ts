@@ -7,7 +7,7 @@ import { MAP_STYLE_NIGHT } from '../config';
 import { buildStyle } from '../map/style';
 import { loadTownIndex, viewOverlapsTown, type TownIndexEntry } from '../map/townIndex';
 import { loadTownModel, ROOF_NAMES, type TownModel } from '../map/townModels';
-import { CarLayer } from './car';
+import { CarSprite } from './carSprite';
 import './drive.css';
 
 setWorkerUrl(workerUrl);
@@ -85,7 +85,7 @@ function lsSet(key: string, value: unknown) {
 const saved = lsGet(LS_POS, null) as { x: number; y: number; h: number } | null;
 const START = fromLngLat(-73.2562, 41.1417); // downtown Fairfield, Post Rd
 
-const car = new CarLayer();
+const car = new CarSprite();
 const st = {
   x: saved?.x ?? START[0],
   y: saved?.y ?? START[1],
@@ -132,6 +132,7 @@ const map = new MLMap({
   interactive: false,
   attributionControl: { compact: true },
 });
+car.addTo(map);
 (window as unknown as { __map: MLMap }).__map = map;
 
 
@@ -141,7 +142,6 @@ function install() {
     map.addSource('qc-marks', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
   }
   if (town && !map.getLayer('town')) map.addLayer(town.layer('town'));
-  if (!map.getLayer('car')) map.addLayer(car.layer('car'));
   if (!map.getLayer('qc-target-line')) {
     map.addLayer({
       id: 'qc-target-line',
@@ -751,8 +751,7 @@ function frame(now: number) {
 
   const grip = Math.min(1, Math.abs(st.speed) / 4) / (1 + Math.abs(st.speed) / 28);
   st.heading = wrapPi(st.heading + steerIn * 2.0 * grip * Math.sign(st.speed || 1) * dt);
-  car.steer += (steerIn * 0.45 - car.steer) * Math.min(1, dt * 10);
-  car.spin += (st.speed * dt) / 0.36;
+  car.braking = keys.has(' ') || (throttle < 0 && st.speed > 0.5) || (throttle > 0 && st.speed < -0.5);
 
   if (st.speed !== 0) {
     // web-mercator metres per real metre at this latitude
@@ -779,6 +778,7 @@ function frame(now: number) {
   const ll = toLngLat(st.x, st.y);
   car.lngLat = ll;
   car.heading = st.heading;
+  car.update();
   const speedZoom = Math.min(1.8, Math.abs(st.speed) / 34);
   map.jumpTo({
     center: ll,
