@@ -8,6 +8,7 @@ import { buildStyle } from '../map/style';
 import { loadTownIndex, viewOverlapsTown, type TownIndexEntry } from '../map/townIndex';
 import { loadTownModel, ROOF_NAMES, type TownModel } from '../map/townModels';
 import { CarSprite } from './carSprite';
+import { RoadSnapper } from './roadSnap';
 import './drive.css';
 
 setWorkerUrl(workerUrl);
@@ -98,6 +99,8 @@ const st = {
   topDown: false,
   ghost: false,
   showModel: true,
+  /** ease the car onto the road it is driving along (like a nav app's snap-to-road) */
+  snap: true,
 };
 const keys = new Set<string>();
 let log: QCEntry[] = lsGet<QCEntry[]>(LS_LOG, []);
@@ -133,6 +136,7 @@ const map = new MLMap({
   attributionControl: { compact: true },
 });
 car.addTo(map);
+const roads = new RoadSnapper(map, fromLngLat);
 (window as unknown as { __map: MLMap }).__map = map;
 
 
@@ -638,6 +642,7 @@ function renderMode() {
   const bits = [st.topDown ? 'top-down' : 'chase cam'];
   if (st.ghost) bits.push('ghost');
   if (!st.showModel) bits.push('generic boxes');
+  if (!st.snap) bits.push('free steering');
   modeEl.textContent = bits.join(' · ');
 }
 
@@ -655,6 +660,7 @@ function action(k: string) {
     case 'm': rate('missing'); break;
     case 'z': undo(); break;
     case 'x': exportLog(); break;
+    case 'k': st.snap = !st.snap; toast(st.snap ? 'Snap to road on' : 'Snap to road off: free steering'); renderMode(); break;
     case 'c': st.topDown = !st.topDown; renderMode(); break;
     case 'v': st.ghost = !st.ghost; toast(st.ghost ? 'Ghost mode: drive through buildings' : 'Collisions on'); renderMode(); break;
     case 'b': st.showModel = !st.showModel; applyVisibility(); toast(st.showModel ? 'LiDAR model' : 'Generic OSM boxes (compare)'); renderMode(); break;
@@ -768,6 +774,22 @@ function frame(now: number) {
       st.x = nx;
       st.y = ny;
     }
+    // Snap to road: pull towards the centreline of the road we're driving along and settle onto its heading.
+    // Steering loosens the grip so you can pull out, change roads or turn into a side street.
+    if (st.snap && Math.abs(st.speed) > 1.5) {
+      const reversing = st.speed < 0;
+      const travel = reversing ? wrapPi(st.heading + Math.PI) : st.heading;
+      const sn = roads.find(st.x, st.y, travel, k);
+      if (sn) {
+        const pull = Math.min(1, dt * (steerIn ? 1.2 : 5));
+        st.x += (sn.x - st.x) * pull;
+        st.y += (sn.y - st.y) * pull;
+        if (!steerIn) {
+          const want = reversing ? wrapPi(sn.dir + Math.PI) : sn.dir;
+          st.heading = wrapPi(st.heading + wrapPi(want - st.heading) * Math.min(1, dt * 4));
+        }
+      }
+    }
   }
 
   // Orbit (Q/E) and a chase camera that lags slightly behind the car's heading.
@@ -811,4 +833,4 @@ requestAnimationFrame(frame);
 loadTown().catch((err) => {
   loading.textContent = `Could not load the town model: ${err}`;
 });
-(window as unknown as { __drive: unknown }).__drive = { st, keys, spotCheck, summary, getTown: () => town, setTarget };
+(window as unknown as { __drive: unknown }).__drive = { st, keys, spotCheck, summary, getTown: () => town, setTarget, roads };
