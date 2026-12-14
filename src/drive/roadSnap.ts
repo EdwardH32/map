@@ -86,9 +86,11 @@ export class RoadSnapper {
    * @param heading direction of travel, radians clockwise from north
    * @param k mercator metres per real metre here
    */
-  find(x: number, y: number, heading: number, k: number): Snap | null {
-    const moved = Math.hypot(x - this.at[0], y - this.at[1]);
-    if (moved > REQUERY_MOVE || performance.now() - this.lastQuery > REQUERY_MS) this.query(x, y);
+  find(x: number, y: number, heading: number, k: number, holdScale = 1, refresh = true): Snap | null {
+    if (refresh) {
+      const moved = Math.hypot(x - this.at[0], y - this.at[1]);
+      if (moved > REQUERY_MOVE || performance.now() - this.lastQuery > REQUERY_MS) this.query(x, y);
+    }
     const s = this.segs;
     let best: Snap | null = null;
     for (let i = 0, j = 0; i < s.length; i += 4, j++) {
@@ -100,12 +102,33 @@ export class RoadSnapper {
       t = Math.max(0, Math.min(1, t));
       const px = ax + t * dx, py = ay + t * dy;
       const dist = Math.hypot(x - px, y - py);
-      if (dist > HOLD[this.cls[j]] * k) continue;
+      if (dist > HOLD[this.cls[j]] * k * holdScale) continue;
       let dir = Math.atan2(dx, dy);
       if (Math.abs(wrapPi(dir - heading)) > Math.PI / 2) dir = wrapPi(dir + Math.PI); // two-way: pick the side we face
       if (Math.abs(wrapPi(dir - heading)) > MAX_ANGLE) continue;
       if (!best || dist < best.dist) best = { x: px, y: py, dir, dist, cls: this.cls[j] };
     }
     return best;
+  }
+
+  /**
+   * Pure-pursuit target: the point on our road a little way ahead (further at speed), and the heading that aims
+   * the car at it from where it is now. Steering towards it curves the car onto the road and round bends smoothly,
+   * with no sideways sliding and no twitch at the corners of the road's polyline.
+   * @param speed metres per second (sign ignored)
+   */
+  pursue(x: number, y: number, heading: number, k: number, speed: number): { dir: number; dist: number; cls: string } | null {
+    const here = this.find(x, y, heading, k);
+    if (!here) return null;
+    const ahead = (7 + 0.55 * Math.abs(speed)) * k;
+    // Walk ahead along the road in two hops so bends are followed rather than cut.
+    let px = here.x, py = here.y, dir = here.dir;
+    for (let hop = 0; hop < 2; hop++) {
+      const lx = px + Math.sin(dir) * ahead * 0.5, ly = py + Math.cos(dir) * ahead * 0.5;
+      const next = this.find(lx, ly, dir, k, 2.2, false);
+      if (!next) { px = lx; py = ly; break; }
+      px = next.x; py = next.y; dir = next.dir;
+    }
+    return { dir: Math.atan2(px - x, py - y), dist: here.dist, cls: here.cls };
   }
 }

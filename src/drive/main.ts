@@ -736,6 +736,8 @@ addEventListener('wheel', (e) => {
 let last = performance.now();
 let lastTarget = 0;
 let lastSave = 0;
+/** snap-to-road steering assist, current turn rate (rad/s) */
+let assistYaw = 0;
 let bonkUntil = 0;
 
 function frame(now: number) {
@@ -774,22 +776,21 @@ function frame(now: number) {
       st.x = nx;
       st.y = ny;
     }
-    // Snap to road: pull towards the centreline of the road we're driving along and settle onto its heading.
-    // Steering loosens the grip so you can pull out, change roads or turn into a side street.
-    if (st.snap && Math.abs(st.speed) > 1.5) {
+    // Snap to road (pure pursuit): aim at a point a little way ahead on the road we're driving along and steer
+    // towards it. The assist turns a virtual wheel with some inertia (turn rate eases in and out, capped), so the
+    // car glides onto the road and round its bends with no sideways sliding. Steering hands control straight back.
+    let assistTarget = 0;
+    if (st.snap && !steerIn && Math.abs(st.speed) > 1.5) {
       const reversing = st.speed < 0;
       const travel = reversing ? wrapPi(st.heading + Math.PI) : st.heading;
-      const sn = roads.find(st.x, st.y, travel, k);
-      if (sn) {
-        const pull = Math.min(1, dt * (steerIn ? 1.2 : 5));
-        st.x += (sn.x - st.x) * pull;
-        st.y += (sn.y - st.y) * pull;
-        if (!steerIn) {
-          const want = reversing ? wrapPi(sn.dir + Math.PI) : sn.dir;
-          st.heading = wrapPi(st.heading + wrapPi(want - st.heading) * Math.min(1, dt * 4));
-        }
+      const p = roads.pursue(st.x, st.y, travel, k, st.speed);
+      if (p) {
+        const want = reversing ? wrapPi(p.dir + Math.PI) : p.dir;
+        assistTarget = Math.max(-0.9, Math.min(0.9, wrapPi(want - st.heading) * 2.2)); // rad/s
       }
     }
+    assistYaw += (assistTarget - assistYaw) * Math.min(1, dt * (steerIn ? 12 : 3.5));
+    st.heading = wrapPi(st.heading + assistYaw * dt);
   }
 
   // Orbit (Q/E) and a chase camera that lags slightly behind the car's heading.
