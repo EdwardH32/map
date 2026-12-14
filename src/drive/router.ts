@@ -142,13 +142,16 @@ export class RoadGraph {
   static fromGeoJSON(fc: GeoJSON.FeatureCollection, fromLngLat: (lng: number, lat: number) => XY) {
     const g = new RoadGraph();
     const count = new Map<string, number>();
-    const lines: { cls: string; name: string; coords: GeoJSON.Position[] }[] = [];
+    const lines: { cls: string; name: string; coords: GeoJSON.Position[]; oneway: boolean }[] = [];
+    // One-way roads: 1 = only in drawing order, -1 = only against it. Data without one-way info: motorways only.
+    const hasOneway = fc.features.some((f) => f.properties?.oneway);
     for (const f of fc.features) {
       const cls = f.properties?.class;
       if (typeof cls !== 'string' || !(cls in CLASS_SPEED) || f.geometry?.type !== 'LineString') continue;
       const coords = f.geometry.coordinates;
       if (coords.length < 2) continue;
-      lines.push({ cls, name: (f.properties?.name as string) || '', coords });
+      const ow = Number(f.properties?.oneway) || 0;
+      lines.push({ cls, name: (f.properties?.name as string) || '', coords: ow < 0 ? [...coords].reverse() : coords, oneway: hasOneway ? ow !== 0 : cls === 'motorway' });
       for (const p of coords) {
         const key = `${p[0]},${p[1]}`;
         count.set(key, (count.get(key) ?? 0) + 1);
@@ -178,7 +181,7 @@ export class RoadGraph {
           cum[j] = cum[j - 1] + Math.hypot(x1 - x0, y1 - y0) / scaleAt((y0 + y1) / 2);
         }
         const a = node(l.coords[start], pts[0]), b = node(l.coords[i], pts[pts.length - 1]);
-        const e = g.edges.push({ a, b, pts, cum, len: cum[cum.length - 1], cls: l.cls, name: l.name, oneway: l.cls === 'motorway' }) - 1;
+        const e = g.edges.push({ a, b, pts, cum, len: cum[cum.length - 1], cls: l.cls, name: l.name, oneway: l.oneway }) - 1;
         g.adj[a].push(e);
         if (b !== a) g.adj[b].push(e);
         for (let s = 0; s < pts.length - 1; s++) {
@@ -402,6 +405,11 @@ export class RoadGraph {
       if (turn === 'straight' && !renamed) continue;
       // same road continuing through a bend at a junction: no instruction
       if (eNext.name && eNext.name === ePrev.name && (turn === 'slight-left' || turn === 'slight-right')) continue;
+      // a junction right at the start: you are already on the next road, so just depart along it
+      if (cum[jn.idx] < 10 && steps.length === 1) {
+        steps[0].name = eNext.name;
+        continue;
+      }
       steps.push({ at: cum[jn.idx], turn, angle, name: eNext.name });
     }
     steps.push({ at: length, turn: 'arrive', angle: 0, name: '' });

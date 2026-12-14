@@ -201,6 +201,8 @@ def assign_addresses(polys3857: list, addrs: list[dict]) -> tuple[list, list]:
 def ept_nodes(dataset: str, area3857: Polygon, max_depth: int) -> tuple[dict, list[str]]:
     meta = json.load(urllib.request.urlopen(f'{LIDAR_BASE}{dataset}/ept.json'))
     B = meta['bounds']
+    if not shapely.box(B[0], B[1], B[3], B[4]).intersects(area3857):
+        return meta, []
 
     def box(key):
         D, X, Y, _ = map(int, key.split('-'))
@@ -220,13 +222,19 @@ def ept_nodes(dataset: str, area3857: Polygon, max_depth: int) -> tuple[dict, li
     return meta, keys
 
 
-def read_lidar(dataset, area3857, footprints3857, max_depth, work):
-    """Returns (dtm grid info, per-building point arrays)."""
+def read_lidar(datasets, area3857, footprints3857, max_depth, work):
+    """Returns (dtm grid info, per-building point arrays). `datasets`: comma-separated EPT names; tiles are
+    streamed from every one that overlaps the area (a statewide survey is often split into blocks)."""
     cache = os.path.join(work, f'lidar-d{max_depth}-single.npz')
     if os.path.exists(cache):
         z = np.load(cache)
         return z
-    meta, keys = ept_nodes(dataset, area3857, max_depth)
+    keys = []
+    for dataset in [d.strip() for d in datasets.split(',') if d.strip()]:
+        _, ks = ept_nodes(dataset, area3857, max_depth)
+        if ks:
+            log(f'LiDAR {dataset}: {len(ks)} tiles')
+        keys += [f'{dataset}/ept-data/{k}' for k in ks]
     log(f'LiDAR: {len(keys)} tiles to stream (depth <= {max_depth})')
 
     W, S, E, N = area3857.bounds
@@ -241,7 +249,7 @@ def read_lidar(dataset, area3857, footprints3857, max_depth, work):
     def fetch(key):
         for attempt in range(4):
             try:
-                with urllib.request.urlopen(f'{LIDAR_BASE}{dataset}/ept-data/{key}.laz', timeout=60) as r:
+                with urllib.request.urlopen(f'{LIDAR_BASE}{key}.laz', timeout=60) as r:
                     return r.read()
             except Exception:
                 time.sleep(1 + attempt * 2)
@@ -609,7 +617,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--town', required=True)
     ap.add_argument('--region', required=True, help='ISO 3166-2, e.g. US-CT')
-    ap.add_argument('--lidar', required=True, help='USGS EPT dataset name on s3://usgs-lidar-public')
+    ap.add_argument('--lidar', required=True, help='USGS EPT dataset name(s) on s3://usgs-lidar-public, comma-separated')
     ap.add_argument('--buffer-km', type=float, default=2.0)
     ap.add_argument('--depth', type=int, default=9, help='EPT depth: 8 ≈ 0.7 pts/m², 9 ≈ 3 pts/m²')
     ap.add_argument('--work', default='.town-work')
@@ -633,7 +641,8 @@ def main():
     log(f'{len(fps)} buildings in {a.town} + {a.buffer_km} km')
     polys = [to3857(shapely.from_wkt(f['wkt'])) for f in fps]
 
-    lid = read_lidar(a.lidar, area3857, polys, a.depth, work)
+    # LiDAR from a little past the edge, so buildings straddling the boundary get all their points
+    lid = read_lidar(a.lidar, area3857.buffer(150 / SC), polys, a.depth, work)
     gsum, gcnt = lid['gsum'], lid['gcnt']
     W, S, CELL = float(lid['W']), float(lid['S']), float(lid['CELL'])
     with np.errstate(invalid='ignore', divide='ignore'):

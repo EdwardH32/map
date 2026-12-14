@@ -17,6 +17,8 @@ const isDark = (t: Theme) => t !== 'day';
 const TILES = import.meta.env.VITE_VECTOR_TILES || 'https://tiles.openfreemap.org/planet';
 /** Local GeoJSON basemap (folder with transportation.geojson + water.geojson) for sandboxed/offline builds. */
 const BASEMAP = import.meta.env.VITE_BASEMAP_GEOJSON;
+/** URL of the compact road file of the local basemap, or '' when the basemap is vector tiles. */
+export const basemapRoadsUrl = () => (BASEMAP ? `${pageRelative(BASEMAP.replace(/\/?$/, '/'))}roads.json` : '');
 const pageRelative = (u: string) => (/^[a-z]+:|^\//i.test(u) ? u : location.href.replace(/[#?].*$/, '').replace(/[^/]*$/, '') + u);
 
 /** VITE_VECTOR_TILES may be a TileJSON URL or a {z}/{x}/{y} template, absolute or relative to the page. */
@@ -595,7 +597,8 @@ export function buildStyle(theme: Theme): StyleSpecification {
       glyphs: GLYPHS,
       light: { anchor: 'viewport', color: dark ? '#d6e2ff' : '#ffffff', intensity: dark ? 0.4 : 0.15, position: [1.15, 300, 40] },
       sources: {
-        transportation: { type: 'geojson', data: `${dir}transportation.geojson`, tolerance: 0.5 },
+        // filled from roads.json (compact) by attachRoads(); see compactRoads.ts
+        transportation: { type: 'geojson', data: { type: 'FeatureCollection', features: [] }, tolerance: 0.5 },
         water: { type: 'geojson', data: `${dir}water.geojson` },
       },
       layers: local,

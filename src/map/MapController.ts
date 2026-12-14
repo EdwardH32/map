@@ -5,7 +5,8 @@ import { AttributionControl, Map as MLMap, Marker, setWorkerUrl, type Expression
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import { MAP_STYLE_DAY, MAP_STYLE_NIGHT, TOMTOM_KEY } from '../config';
-import { buildStyle } from './style';
+import { attachRoads } from './compactRoads';
+import { basemapRoadsUrl, buildStyle } from './style';
 import { boundsOverlap, loadTownIndex, viewOverlapsTown, type TownIndexEntry } from './townIndex';
 import type { TownModel } from './townModels';
 
@@ -60,6 +61,7 @@ export class MapController {
     // ?debug exposes the map for automated screenshots / poking around in devtools.
     if (import.meta.env.DEV || location.search.includes('debug')) (window as unknown as { __map: MLMap }).__map = m;
     m.on('style.load', () => this.installLayers());
+    if (basemapRoadsUrl()) void attachRoads(m, basemapRoadsUrl());
     m.on('contextmenu', (e) => this.onLongPress?.([e.lngLat.lng, e.lngLat.lat]));
     m.on('click', 'route-alt', (e) => {
       const idx = e.features?.[0]?.properties?.idx;
@@ -223,6 +225,15 @@ export class MapController {
           .catch((err) => console.warn('town model', entry.slug, err))
           .finally(() => this.townsLoading.delete(entry.slug));
       }
+    }
+    // Free towns well outside the view (a whole county of models would not fit in a phone's memory).
+    const dw = e - w, dh = n - s;
+    for (const [slug, t] of this.towns) {
+      if (boundsOverlap(t.entry, w - dw, s - dh, e + dw, n + dh)) continue;
+      const id = this.townLayerId(t);
+      if (this.map.getLayer(id)) this.map.removeLayer(id);
+      t.dispose();
+      this.towns.delete(slug);
     }
     this.applyBuildings3d();
   }

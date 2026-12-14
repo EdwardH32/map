@@ -47,6 +47,11 @@ const hasRoadGeoJSON = (m: MLMap) => {
   return src?.type === 'geojson' && !!src.getData;
 };
 
+/** Hand over the road network directly (e.g. the decoded compact road file) instead of reading it back from the map. */
+export function registerRoadData(m: MLMap, p: Promise<GeoJSON.FeatureCollection | null>) {
+  roadData.set(m, p);
+}
+
 /** The whole road network as GeoJSON, read once per map, if the basemap is local GeoJSON (else null). */
 export function roadGeoJSON(m: MLMap): Promise<GeoJSON.FeatureCollection | null> {
   let p = roadData.get(m);
@@ -141,7 +146,7 @@ export class RoadMatcher {
     this.lastQuery = performance.now();
     if (this.whole) return;
     const m = this.map;
-    if (hasRoadGeoJSON(m)) {
+    if (roadData.has(m) || hasRoadGeoJSON(m)) {
       this.whole = true;
       roadGeoJSON(m).then((fc) => {
         if (!fc) return void (this.whole = false);

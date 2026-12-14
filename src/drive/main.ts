@@ -2,15 +2,17 @@
 import { Map as MLMap, setWorkerUrl, type GeoJSONSource } from 'maplibre-gl';
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 import 'maplibre-gl/dist/maplibre-gl.css';
-import type { Feature, FeatureCollection } from 'geojson';
+import type { FeatureCollection } from 'geojson';
 import { MAP_STYLE_NIGHT } from '../config';
-import { buildStyle } from '../map/style';
-import { loadTownIndex, viewOverlapsTown, type TownIndexEntry } from '../map/townIndex';
-import { loadTownModel, ROOF_NAMES, type TownModel } from '../map/townModels';
+import { attachRoads } from '../map/compactRoads';
+import { basemapRoadsUrl, buildStyle } from '../map/style';
+import { loadTownIndex, viewOverlapsTown } from '../map/townIndex';
+import { ROOF_NAMES } from '../map/townModels';
 import { CarSprite } from './carSprite';
 import { GotoDialog, Nav, fmtDist, type Destination, type SearchHit } from './nav';
-import { RoadMatcher } from './roadSnap';
+import { RoadMatcher, registerRoadData } from './roadSnap';
 import { Router } from './router';
+import { World, type Loaded } from './world';
 import './drive.css';
 
 setWorkerUrl(workerUrl);
@@ -22,25 +24,6 @@ const DEG = 180 / Math.PI;
 const toLngLat = (x: number, y: number): [number, number] => [(x / R) * DEG, (2 * Math.atan(Math.exp(y / R)) - Math.PI / 2) * DEG];
 const fromLngLat = (lng: number, lat: number): [number, number] => [(lng / DEG) * R, R * Math.log(Math.tan(Math.PI / 4 + lat / DEG / 2))];
 const wrapPi = (a: number) => Math.atan2(Math.sin(a), Math.cos(a));
-
-function pointInRing(px: number, py: number, ring: Float32Array, a: number, b: number) {
-  let c = false;
-  for (let i = a, j = b - 1; i < b; j = i++) {
-    const xi = ring[i * 2], yi = ring[i * 2 + 1], xj = ring[j * 2], yj = ring[j * 2 + 1];
-    if (yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi) + xi) c = !c;
-  }
-  return c;
-}
-
-function pointInLonLatRing(px: number, py: number, ring: number[][]) {
-  let c = false;
-  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
-    const [xi, yi] = ring[i];
-    const [xj, yj] = ring[j];
-    if (yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi) + xi) c = !c;
-  }
-  return c;
-}
 
 /* ------------------------------------ state ------------------------------------- */
 
@@ -106,22 +89,12 @@ const st = {
 };
 const keys = new Set<string>();
 let log: QCEntry[] = lsGet<QCEntry[]>(LS_LOG, []);
-let town: TownModel | null = null;
-/** street address per building ('' = none on record), from the model's .addr.json sidecar */
-let addr: { labels: string[]; postcodes: string[]; pc: number[] } | null = null;
-const addressOf = (i: number) => (i >= 0 && addr?.labels[i]) || '';
-const fullAddress = (i: number) => {
-  const a = addressOf(i);
-  const pc = addr && addr.pc[i] >= 0 ? addr.postcodes[addr.pc[i]] : '';
-  return a ? `${a}${pc ? `, CT ${pc}` : ''}` : '';
-};
-let entry: TownIndexEntry | null = null;
-let spot = -1; // building index under random spot-check, -1 = free driving
+/** every town model in the index; nearby ones are loaded (see updateTowns) */
+let world: World | null = null;
+const addressOf = (g: number) => world?.addressOf(g) ?? '';
+const fullAddress = (g: number) => world?.fullAddress(g) ?? '';
+let spot = -1; // building (county-wide id) under random spot-check, -1 = free driving
 let target = -1; // building currently highlighted
-let inTown: Uint32Array = new Uint32Array(0); // building indices inside the town boundary (spot-check pool)
-const grid = new Map<number, number[]>(); // 40 m cells → building indices (for collisions + targeting)
-const CELL = 40;
-const cellKey = (cx: number, cy: number) => (cx + 4096) * 8192 + (cy + 4096);
 
 /* ------------------------------------- map -------------------------------------- */
 
@@ -138,6 +111,7 @@ const map = new MLMap({
   attributionControl: { compact: true },
 });
 car.addTo(map);
+if (basemapRoadsUrl()) registerRoadData(map, attachRoads(map, basemapRoadsUrl()));
 const roads = new RoadMatcher(map, fromLngLat);
 const router = new Router(map, fromLngLat, toLngLat);
 const nav = new Nav(map, router, toLngLat, (m) => toast(m));
@@ -150,7 +124,7 @@ function install() {
     map.addSource('qc-target', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
     map.addSource('qc-marks', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
   }
-  if (town && !map.getLayer('town')) map.addLayer(town.layer('town'));
+  for (const L of world?.loaded ?? []) if (L) addTownLayer(L);
   if (!map.getLayer('qc-target-line')) {
     map.addLayer({
       id: 'qc-target-line',
@@ -180,145 +154,99 @@ map.on('style.load', install);
 function applyVisibility() {
   if (!map.isStyleLoaded()) return;
   const b = map.getBounds();
-  const overTown = !!entry && viewOverlapsTown(entry, b.getWest(), b.getSouth(), b.getEast(), b.getNorth());
+  const overTown = !!world && world.loaded.some((L) => L && viewOverlapsTown(L.entry, b.getWest(), b.getSouth(), b.getEast(), b.getNorth()));
   const set = (id: string, on: boolean) => {
     if (map.getLayer(id) && map.getLayoutProperty(id, 'visibility') !== (on ? 'visible' : 'none')) {
       map.setLayoutProperty(id, 'visibility', on ? 'visible' : 'none');
     }
   };
-  const model = st.showModel && !!town;
-  set('town', model);
+  const model = st.showModel && !!world;
+  for (const L of world?.loaded ?? []) if (L) set(`town-${L.entry.slug}`, model);
   set('building-3d', !(model && overTown));
   set('building-roof', !(model && overTown));
 }
 
 /* ----------------------------------- town data ---------------------------------- */
 
-async function loadTown() {
+const townLayerId = (L: Loaded) => `town-${L.entry.slug}`;
+function addTownLayer(L: Loaded) {
+  if (!map.isStyleLoaded() && !map.getStyle()) return;
+  if (map.getLayer(townLayerId(L))) return;
+  map.addLayer(L.model.layer(townLayerId(L)), map.getLayer('qc-target-line') ? 'qc-target-line' : undefined);
+}
+
+let lastTownCheck = 0;
+let townQueue = Promise.resolve();
+let currentSlot = -1;
+/** Load towns the car is near (one at a time), drop ones it has left far behind, say which town it is in. */
+function updateTowns(now: number) {
+  if (!world || now - lastTownCheck < 1000) return;
+  lastTownCheck = now;
+  const w = world;
+  for (const s of w.slotsNear(st.x, st.y, 1500)) {
+    if (w.loaded[s] || w.isLoading(s)) continue;
+    townQueue = townQueue.then(() => w.ensure(s).then(() => undefined)).catch((err) => console.warn('town', w.entries[s].slug, err));
+  }
+  const keep = new Set(w.slotsNear(st.x, st.y, 4000));
+  const pinned = new Set([spot, target, nav.dest?.idx ?? -1].filter((g) => g >= 0).map((g) => w.slotOfId(g)));
+  w.loaded.forEach((L, s) => {
+    if (L && !keep.has(s) && !pinned.has(s)) w.unload(s);
+  });
+  const here = w.slotAt(st.x, st.y);
+  if (here >= 0 && here !== currentSlot) {
+    if (currentSlot >= 0) toast(`Entering ${w.entries[here].name}`);
+    currentSlot = here;
+  }
+}
+
+async function loadWorld() {
   const idx = await loadTownIndex();
-  entry = idx[0] ?? null;
-  if (!entry) {
+  if (!idx.length) {
     loading.textContent = 'No town models found in /models/index.json';
     return;
   }
-  loading.textContent = `Loading ${entry.name} (${entry.buildings.toLocaleString()} buildings)…`;
-  const addrReq = entry.addresses
-    ? fetch(`${import.meta.env.BASE_URL}models/${entry.addresses}`).then((r) => (r.ok ? r.json() : null)).catch(() => null)
-    : Promise.resolve(null);
-  town = await loadTownModel(entry, 'night');
-  addr = await addrReq;
-  const I = town.info;
-  const [ox, oy] = entry.origin3857;
-  const pool: number[] = [];
-  const ring = entry.town.coordinates[0];
-  for (let i = 0; i < I.count; i++) {
-    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-    for (let k = I.ringStart[I.ringOff[i]]; k < I.ringStart[I.ringOff[i + 1]]; k++) {
-      const x = I.ring[k * 2] + ox, y = I.ring[k * 2 + 1] + oy;
-      if (x < x0) x0 = x;
-      if (x > x1) x1 = x;
-      if (y < y0) y0 = y;
-      if (y > y1) y1 = y;
+  const w = (world = new World(idx));
+  w.onChange = (slot, loaded) => {
+    const L = w.loaded[slot];
+    if (loaded && L) {
+      if (w.reattach(slot, log)) lsSet(LS_LOG, log);
+      rebuildRated();
+      addTownLayer(L);
+    } else {
+      const id = `town-${w.entries[slot].slug}`;
+      if (map.getLayer(id)) map.removeLayer(id);
+      if (target >= 0 && !w.get(target)) setTarget(-1);
     }
-    for (let cx = Math.floor(x0 / CELL); cx <= Math.floor(x1 / CELL); cx++) {
-      for (let cy = Math.floor(y0 / CELL); cy <= Math.floor(y1 / CELL); cy++) {
-        const k = cellKey(cx - Math.floor(ox / CELL), cy - Math.floor(oy / CELL));
-        let list = grid.get(k);
-        if (!list) grid.set(k, (list = []));
-        list.push(i);
-      }
-    }
-    const [lng, lat] = toLngLat(I.cx[i] + ox, I.cy[i] + oy);
-    if (pointInLonLatRing(lng, lat, ring)) pool.push(i);
+    applyVisibility();
+    chooseLabels();
+    renderPanel();
+  };
+  rebuildRated();
+  // First the town the car is in (or the nearest one), behind the loading screen; the rest stream in.
+  let first = w.slotAt(st.x, st.y);
+  if (first < 0) first = w.slotsNear(st.x, st.y, 3000)[0] ?? 0;
+  const e = w.entries[first];
+  loading.textContent = `Loading ${e.name} (${e.buildings.toLocaleString()} buildings)…`;
+  if (w.slotAt(st.x, st.y) < 0) {
+    // saved position outside every town: start in the middle of the first one
+    const c = e.town.coordinates[0].reduce((a, p) => [a[0] + p[0] / e.town.coordinates[0].length, a[1] + p[1] / e.town.coordinates[0].length], [0, 0]);
+    [st.x, st.y] = fromLngLat(c[0], c[1]);
   }
-  inTown = Uint32Array.from(pool);
-  // Ratings are keyed by building index, which changes whenever the model is rebuilt: re-attach each one to
-  // whatever building now stands at its saved location.
-  let moved = 0;
-  for (const e of log) {
-    if (e.idx < 0) continue;
-    const [mx, my] = fromLngLat(e.lng, e.lat);
-    const j = buildingAt(mx, my);
-    if (j >= 0 && j !== e.idx) {
-      e.idx = j;
-      moved++;
-    }
-  }
-  if (moved) saveLog();
+  await w.ensure(first);
+  currentSlot = first;
   loading.remove();
   if (map.isStyleLoaded()) install();
   else map.once('idle', install);
-  toast(`${entry.name}: ${I.count.toLocaleString()} buildings loaded. Press N for a random spot check.`);
+  toast(`${idx.length > 1 ? `${idx.length} towns, ${w.total.toLocaleString()} buildings. ` : ''}${e.name} loaded. Press N for a random spot check.`);
 }
 
-function cellsNear(x: number, y: number, radius: number): number[] {
-  if (!entry) return [];
-  const [ox, oy] = entry.origin3857;
-  const out: number[] = [];
-  const seen = new Set<number>();
-  const r = Math.ceil(radius / CELL);
-  const bx = Math.floor(x / CELL) - Math.floor(ox / CELL);
-  const by = Math.floor(y / CELL) - Math.floor(oy / CELL);
-  for (let cx = bx - r; cx <= bx + r; cx++) {
-    for (let cy = by - r; cy <= by + r; cy++) {
-      for (const i of grid.get(cellKey(cx, cy)) ?? []) {
-        if (!seen.has(i)) {
-          seen.add(i);
-          out.push(i);
-        }
-      }
-    }
-  }
-  return out;
-}
-
-function buildingAt(x: number, y: number): number {
-  if (!town || !entry) return -1;
-  const I = town.info;
-  const [ox, oy] = entry.origin3857;
-  for (const i of cellsNear(x, y, 1)) {
-    // even-odd over every ring of the building: inside one wing = inside; inside a hole = outside
-    let inside = false;
-    for (let r = I.ringOff[i]; r < I.ringOff[i + 1]; r++) {
-      if (pointInRing(x - ox, y - oy, I.ring, I.ringStart[r], I.ringStart[r + 1])) inside = !inside;
-    }
-    if (inside) return i;
-  }
-  return -1;
-}
+const cellsNear = (x: number, y: number, radius: number) => world?.cellsNear(x, y, radius) ?? [];
+const buildingAt = (x: number, y: number) => world?.buildingAt(x, y) ?? -1;
 
 /* ---------------------------------- targeting ----------------------------------- */
 
-function targetFeature(i: number): Feature | null {
-  if (!town || !entry || i < 0) return null;
-  const I = town.info;
-  const [ox, oy] = entry.origin3857;
-  // The building's outline: every wall edge except the ones where two of its wings meet.
-  const lines: [number, number][][] = [];
-  for (let r = I.ringOff[i]; r < I.ringOff[i + 1]; r++) {
-    const a = I.ringStart[r], b = I.ringStart[r + 1];
-    let run: [number, number][] = [];
-    for (let k = a; k < b; k++) {
-      const nx = k + 1 < b ? k + 1 : a;
-      if (I.inner[k]) {
-        if (run.length > 1) lines.push(run);
-        run = [];
-        continue;
-      }
-      if (!run.length) run.push(toLngLat(I.ring[k * 2] + ox, I.ring[k * 2 + 1] + oy));
-      run.push(toLngLat(I.ring[nx * 2] + ox, I.ring[nx * 2 + 1] + oy));
-    }
-    if (run.length > 1) lines.push(run);
-  }
-  return { type: 'Feature', properties: {}, geometry: { type: 'MultiLineString', coordinates: lines } };
-}
-
-function describe(i: number) {
-  if (!town) return '';
-  const I = town.info;
-  const lidar = (I.flags[i] & 2) !== 0;
-  return `${ROOF_NAMES[I.kind[i]] ?? '?'} · ${I.height[i].toFixed(1)} m · ${lidar ? 'LiDAR' : 'guessed'}`;
-}
+const targetFeature = (g: number) => world?.outline(g) ?? null;
+const describe = (g: number) => world?.describe(g) ?? '';
 
 function setTarget(i: number, force = false) {
   if (i === target && !force) return;
@@ -332,15 +260,15 @@ function setTarget(i: number, force = false) {
 
 /** The building the driver is looking at: closest one ahead, within 70 m. */
 function pickTarget() {
-  if (spot >= 0) return setTarget(spot);
-  if (!town || !entry) return;
-  const I = town.info;
-  const [ox, oy] = entry.origin3857;
+  if (spot >= 0 && world?.get(spot)) return setTarget(spot);
+  if (!world) return;
   const k = 1 / Math.cos(Math.atan(Math.sinh(st.y / R)));
   const fx = Math.sin(st.heading + st.orbit), fy = Math.cos(st.heading + st.orbit);
   let best = -1, bestScore = Infinity;
-  for (const i of cellsNear(st.x, st.y, 70 * k)) {
-    const dx = (I.cx[i] + ox - st.x) / k, dy = (I.cy[i] + oy - st.y) / k;
+  for (const g of cellsNear(st.x, st.y, 70 * k)) {
+    const c = world.center(g);
+    if (!c) continue;
+    const dx = (c[0] - st.x) / k, dy = (c[1] - st.y) / k;
     const d = Math.hypot(dx, dy);
     if (d > 70) continue;
     const ahead = d > 0 ? (dx * fx + dy * fy) / d : 1;
@@ -348,7 +276,7 @@ function pickTarget() {
     const score = d * (2 - ahead);
     if (score < bestScore) {
       bestScore = score;
-      best = i;
+      best = g;
     }
   }
   setTarget(best);
@@ -362,19 +290,23 @@ const labelsEl = document.getElementById('labels')!;
 const labelPool: HTMLDivElement[] = [];
 let labelSet: number[] = [];
 let showLabels = true;
-let rated = new Map<number, Verdict>(log.map((e) => [e.idx, e.verdict]));
+/** verdict per county-wide building id */
+let rated = new Map<number, Verdict>();
+function rebuildRated() {
+  rated = new Map(world ? log.map((e) => [world!.id(e.town, e.idx), e.verdict] as [number, Verdict]).filter(([g]) => g >= 0) : []);
+}
 
 function chooseLabels() {
   const next: number[] = [];
-  if (town && entry && showLabels) {
-    const I = town.info;
-    const [ox, oy] = entry.origin3857;
+  if (world && showLabels) {
     const k = 1 / Math.cos(Math.atan(Math.sinh(st.y / R)));
     const look = st.topDown ? null : st.camBearing + st.orbit;
     const range = st.topDown ? 140 : 120;
     const cand: [number, number][] = [];
     for (const i of cellsNear(st.x, st.y, range * k)) {
-      const dx = (I.cx[i] + ox - st.x) / k, dy = (I.cy[i] + oy - st.y) / k;
+      const c = world.center(i);
+      if (!c) continue;
+      const dx = (c[0] - st.x) / k, dy = (c[1] - st.y) / k;
       const d = Math.hypot(dx, dy);
       if (d > range) continue;
       if (look !== null && d > 15 && (dx * Math.sin(look) + dy * Math.cos(look)) / d < -0.2) continue;
@@ -401,7 +333,7 @@ function chooseLabels() {
     const v = rated.get(i);
     const isTarget = i === target;
     el.className = `bnum${isTarget ? (i === spot ? ' spot' : ' target') : ''}${v ? (v === 'good' ? ' good' : ' bad') : ''}`;
-    const name = addressOf(i) || `#${i}`;
+    const name = addressOf(i) || world?.tag(i) || '';
     el.textContent = `${v ? (v === 'good' ? '✓ ' : '✗ ') : ''}${name}${isTarget ? ` · ${describe(i)}` : ''}`;
   });
   placeLabels();
@@ -409,14 +341,19 @@ function chooseLabels() {
 
 /** Project each label to the screen with the matrix the model was just drawn with, so they stick to the roofs. */
 function placeLabels() {
-  if (!town) return;
-  const I = town.info;
-  const m = town.lastMVP.elements;
+  if (!world) return;
   const W = map.getCanvas().clientWidth, H = map.getCanvas().clientHeight;
   labelPool.forEach((el, j) => {
     const i = labelSet[j];
     if (i === undefined) return;
-    const x = I.cx[i], y = I.cy[i], z = I.height[i] + 1.2;
+    const b = world!.get(i);
+    if (!b) {
+      el.style.display = 'none';
+      return;
+    }
+    const I = b.L.model.info;
+    const m = b.L.model.lastMVP.elements;
+    const x = I.cx[b.i], y = I.cy[b.i], z = I.height[b.i] + 1.2;
     const cw = m[3] * x + m[7] * y + m[11] * z + m[15];
     if (cw <= 0) {
       el.style.display = 'none';
@@ -439,7 +376,7 @@ map.on('render', placeLabels);
 
 function saveLog() {
   lsSet(LS_LOG, log);
-  rated = new Map(log.map((e) => [e.idx, e.verdict]));
+  rebuildRated();
   chooseLabels();
   refreshMarks();
   renderPanel();
@@ -456,27 +393,28 @@ function refreshMarks() {
 }
 
 function rate(verdict: Verdict) {
-  if (!town || !entry) return;
-  const [ox, oy] = entry.origin3857;
+  if (!world) return;
   if (verdict === 'missing') {
     const [lng, lat] = toLngLat(st.x, st.y);
-    log.push({ t: new Date().toISOString(), town: entry.slug, idx: -1, lng, lat, kind: '', height: 0, lidar: false, verdict, sample: 'driveby' });
+    const here = world.slotAt(st.x, st.y);
+    log.push({ t: new Date().toISOString(), town: here >= 0 ? world.entries[here].slug : '', idx: -1, lng, lat, kind: '', height: 0, lidar: false, verdict, sample: 'driveby' });
     saveLog();
     toast('Logged a missing building at the car');
     return;
   }
-  const i = target;
-  if (i < 0) {
+  const b = world.get(target);
+  if (!b) {
     toast('No building targeted. Drive up to one, or press N for a spot check');
     return;
   }
-  const I = town.info;
-  const [lng, lat] = toLngLat(I.cx[i] + ox, I.cy[i] + oy);
-  const sample = i === spot ? 'random' : 'driveby';
-  log = log.filter((e) => !(e.town === entry!.slug && e.idx === i));
+  const g = target, i = b.i, slug = b.L.entry.slug;
+  const I = b.L.model.info;
+  const [lng, lat] = toLngLat(...world.center(g)!);
+  const sample = g === spot ? 'random' : 'driveby';
+  log = log.filter((e) => !(e.town === slug && e.idx === i));
   log.push({
     t: new Date().toISOString(),
-    town: entry.slug,
+    town: slug,
     idx: i,
     lng: +lng.toFixed(7),
     lat: +lat.toFixed(7),
@@ -485,29 +423,48 @@ function rate(verdict: Verdict) {
     lidar: (I.flags[i] & 2) !== 0,
     verdict,
     sample,
-    address: fullAddress(i) || undefined,
+    address: fullAddress(g) || undefined,
   });
   saveLog();
-  toast(`${addressOf(i) || `#${i}`}: ${VERDICT_LABEL[verdict]}`);
-  if (sample === 'random') spotCheck();
+  toast(`${addressOf(g) || world.tag(g)}: ${VERDICT_LABEL[verdict]}`);
+  if (sample === 'random') void spotCheck();
 }
 
-function spotCheck() {
-  if (!town || !entry || !inTown.length) return;
-  const I = town.info;
-  const [ox, oy] = entry.origin3857;
-  const done = new Set(log.filter((e) => e.sample === 'random').map((e) => e.idx));
-  let i = -1;
+/** A random building anywhere in the county (every building equally likely), not yet spot-checked. */
+function randomBuilding() {
+  if (!world) return -1;
+  const done = new Set(log.filter((e) => e.sample === 'random').map((e) => world!.id(e.town, e.idx)));
+  let g = -1;
   for (let tries = 0; tries < 50; tries++) {
-    i = inTown[Math.floor(Math.random() * inTown.length)];
-    if (!done.has(i)) break;
+    g = Math.floor(Math.random() * world.total);
+    if (!done.has(g)) break;
   }
-  spot = i;
-  const k = 1 / Math.cos(Math.atan(Math.sinh((I.cy[i] + oy) / R)));
-  const size = Math.sqrt(I.area[i]) / k; // true metres
+  return g;
+}
+
+let spotBusy = false;
+async function spotCheck() {
+  if (!world || spotBusy) return;
+  const g = randomBuilding();
+  if (g < 0) return;
+  spotBusy = true;
+  const slot = world.slotOfId(g);
+  if (!world.loaded[slot]) toast(`Loading ${world.entries[slot].name}…`);
+  try {
+    await world.ensure(slot);
+  } finally {
+    spotBusy = false;
+  }
+  const b = world.get(g);
+  if (!b) return;
+  const I = b.L.model.info;
+  const i = g;
+  spot = g;
+  const [tx, ty] = world.center(g)!;
+  const k = 1 / Math.cos(Math.atan(Math.sinh(ty / R)));
+  const size = Math.sqrt(I.area[b.i]) / k; // true metres
   const d = 16 + size * 0.9;
   // Try 16 directions; take the first where the car sits on open ground with a clear view of the target.
-  const tx = I.cx[i] + ox, ty = I.cy[i] + oy;
   const start = Math.random() * Math.PI * 2;
   let th = start, fallback = NaN;
   for (let n = 0; n < 16; n++) {
@@ -568,7 +525,7 @@ function summary() {
 }
 
 function exportJSON() {
-  return JSON.stringify({ exported: new Date().toISOString(), town: entry?.slug, summary: summary(), entries: log }, null, 2);
+  return JSON.stringify({ exported: new Date().toISOString(), towns: [...new Set(log.map((e) => e.town))], summary: summary(), entries: log }, null, 2);
 }
 
 function exportLog() {
@@ -597,7 +554,7 @@ async function copyExport() {
 function downloadExport() {
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([exportJSON()], { type: 'application/json' }));
-  a.download = `${entry?.slug ?? 'town'}-qc-${new Date().toISOString().slice(0, 10)}.json`;
+  a.download = `qc-${new Date().toISOString().slice(0, 10)}.json`;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
@@ -626,7 +583,7 @@ function renderPanel() {
   const tgt =
     target >= 0
       ? `<div class="tgt"><div class="addr">${where ? esc(where) : '<span class="dim">No address on record</span>'}</div>
-         <div class="meta"><b>#${target}</b> ${describe(target)}</div></div>`
+         <div class="meta"><b>${world?.tag(target) ?? ''}</b> ${world?.townName(target) ?? ''} · ${describe(target)}</div></div>`
       : '<div class="tgt dim">No building targeted</div>';
   panel.innerHTML = `
     <div class="ph">${spot >= 0 ? '<span class="badge">SPOT CHECK</span>' : 'Free drive'}
@@ -657,49 +614,83 @@ function renderMode() {
 
 /* ---------------------------------- navigation ---------------------------------- */
 
-function destOf(i: number): Destination | null {
-  if (!town || !entry || i < 0) return null;
-  const [ox, oy] = entry.origin3857;
-  return { x: town.info.cx[i] + ox, y: town.info.cy[i] + oy, label: addressOf(i) || `Building #${i}`, idx: i };
+function destOf(g: number): Destination | null {
+  const c = world?.center(g);
+  if (!world || !c) return null;
+  return { x: c[0], y: c[1], label: addressOf(g) || `Building ${world.tag(g)}, ${world.townName(g)}`, idx: g };
 }
 
-/** Destination search: street addresses, building numbers (#123), or a random building. */
+/** Destination for any building in the county, loading its town first if need be. */
+async function destOfAsync(g: number): Promise<Destination | null> {
+  if (!world || g < 0) return null;
+  await world.ensure(world.slotOfId(g));
+  return destOf(g);
+}
+
+/** Address lists per town for the search box, fetched the first time it opens (they are small next to models). */
+const addrLists: ({ labels: string[] } | null | undefined)[] = [];
+function loadAddressLists() {
+  if (!world || addrLists.length) return;
+  const w = world;
+  w.entries.forEach((_, s) => {
+    addrLists[s] = undefined;
+    void w.addresses(s).then((a) => {
+      addrLists[s] = a ?? null;
+      if (goto.open) goto.refresh();
+    });
+  });
+}
+
+/** Destination search: street addresses in every town (nearest towns first), #building in this town, or random. */
 function searchDest(q: string): SearchHit[] {
-  if (!town || !entry) return [];
-  const n = town.info.cx.length;
+  if (!world) return [];
+  const w = world;
+  loadAddressLists();
   const k = 1 / Math.cos(Math.atan(Math.sinh(st.y / R)));
-  const away = (i: number) => {
-    const d = destOf(i)!;
-    return `#${i} · ${fmtDist(Math.hypot(d.x - st.x, d.y - st.y) / k).replace('now', 'here')} away`;
+  const sub = (g: number, pre = '') => {
+    const c = w.center(g);
+    const where = c ? `${fmtDist(Math.hypot(c[0] - st.x, c[1] - st.y) / k).replace('now', 'here')} away` : w.townName(g);
+    return `${pre}${w.tag(g)} · ${c ? `${w.townName(g)} · ${where}` : where}`;
   };
-  const hit = (i: number, sub?: string): SearchHit => ({ label: addressOf(i) || `Building #${i}`, sub: sub ?? away(i), pick: () => destOf(i) });
+  const label = (g: number) => {
+    const s = w.slotOfId(g);
+    return addrLists[s]?.labels[g - w.base[s]] || addressOf(g) || `Building ${w.tag(g)}`;
+  };
+  const hit = (g: number, pre = ''): SearchHit => ({ label: label(g), sub: sub(g, pre), pick: () => destOfAsync(g) });
   const out: SearchHit[] = [];
   if (!q) {
-    out.push({
-      label: 'Random building',
-      sub: 'somewhere in town',
-      pick: () => (inTown.length ? destOf(inTown[Math.floor(Math.random() * inTown.length)]) : null),
-    });
-    if (target >= 0) out.push(hit(target, `targeted · ${away(target)}`));
+    out.push({ label: 'Random building', sub: `anywhere in ${w.entries.length > 1 ? 'the county' : 'town'}`, pick: () => destOfAsync(randomBuilding()) });
+    if (target >= 0) out.push(hit(target, 'targeted · '));
     return out;
   }
-  const num = /^#?(\d+)$/.exec(q);
-  if (num && q.startsWith('#') && +num[1] < n) out.push(hit(+num[1]));
-  if (addr) {
-    const ql = q.toLowerCase();
+  const num = /^#(\d+)$/.exec(q);
+  const here = currentSlot >= 0 ? currentSlot : 0;
+  if (num && +num[1] < w.entries[here].buildings) out.push(hit(w.base[here] + +num[1]));
+  const ql = q.toLowerCase();
+  const starts: number[] = [], within: number[] = [];
+  // nearest towns first
+  const order = w.entries.map((_, s) => s).sort((a, b) => dist2(a) - dist2(b));
+  function dist2(s: number) {
+    const [bw, bs, be, bn] = w.entries[s].bounds;
+    const [lng, lat] = toLngLat(st.x, st.y);
+    const dx = Math.max(bw - lng, 0, lng - be), dy = Math.max(bs - lat, 0, lat - bn);
+    return dx * dx + dy * dy;
+  }
+  for (const s of order) {
+    const L = addrLists[s]?.labels;
+    if (!L) continue;
     const seen = new Set<string>();
-    const starts: number[] = [], within: number[] = [];
-    for (let i = 0; i < addr.labels.length && starts.length < 8; i++) {
-      const l = addr.labels[i];
+    for (let i = 0; i < L.length && starts.length < 8; i++) {
+      const l = L[i];
       if (!l || seen.has(l)) continue;
       const at = l.toLowerCase().indexOf(ql);
       if (at < 0) continue;
       seen.add(l);
-      (at === 0 ? starts : within).push(i);
+      (at === 0 ? starts : within).push(w.base[s] + i);
     }
-    for (const i of [...starts, ...within].slice(0, 8 - out.length)) out.push(hit(i));
+    if (starts.length >= 8) break;
   }
-  if (!out.length && num && +num[1] < n) out.push(hit(+num[1]));
+  for (const g of [...starts, ...within].slice(0, 8 - out.length)) out.push(hit(g));
   return out;
 }
 
@@ -715,7 +706,7 @@ const goto = new GotoDialog(searchDest, navigateTo);
 
 function action(k: string) {
   switch (k) {
-    case 'n': spotCheck(); break;
+    case 'n': void spotCheck(); break;
     case 'escape': if (nav.active) nav.stop(); else endSpot(); break;
     case 'f': goto.show(); break;
     case 'p': nav.toggleAutopilot(); break;
@@ -881,6 +872,7 @@ function frame(now: number) {
   }
 
   nav.update(now, st.x, st.y, st.heading, st.speed);
+  updateTowns(now);
 
   // Orbit (Q/E) and a chase camera that lags slightly behind the car's heading.
   if (down('q')) st.orbit = wrapPi(st.orbit - 1.6 * dt);
@@ -932,7 +924,7 @@ function frame(now: number) {
 renderPanel();
 renderMode();
 requestAnimationFrame(frame);
-loadTown().catch((err) => {
+loadWorld().catch((err) => {
   loading.textContent = `Could not load the town model: ${err}`;
 });
-(window as unknown as { __drive: unknown }).__drive = { st, keys, spotCheck, summary, getTown: () => town, setTarget, roads, disp, nav, router, navigateTo, destOf, searchDest };
+(window as unknown as { __drive: unknown }).__drive = { st, keys, spotCheck, summary, getWorld: () => world, setTarget, roads, disp, nav, router, navigateTo, destOf, searchDest };

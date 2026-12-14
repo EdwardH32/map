@@ -14,7 +14,7 @@ export interface Destination {
 export interface SearchHit {
   label: string;
   sub: string;
-  pick: () => Destination | null;
+  pick: () => Destination | null | Promise<Destination | null>;
 }
 
 const OFF_ROUTE_M = 25;
@@ -334,7 +334,7 @@ export class GotoDialog {
     this.input.blur();
   }
 
-  private refresh() {
+  refresh() {
     this.hits = this.search(this.input.value.trim());
     this.sel = 0;
     this.render();
@@ -346,8 +346,12 @@ export class GotoDialog {
       : '<div class="none">No matches</div>';
   }
 
-  private pick(i: number) {
-    const d = this.hits[i]?.pick();
+  private async pick(i: number) {
+    const h = this.hits[i];
+    if (!h) return;
+    const p = h.pick();
+    if (p instanceof Promise) this.list.innerHTML = '<div class="none">Loading that town…</div>';
+    const d = await p;
     if (!d) return;
     this.close();
     this.choose(d);

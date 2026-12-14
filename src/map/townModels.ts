@@ -394,6 +394,20 @@ export class TownModel {
     }
   }
 
+  /** Free GPU buffers and materials; remove the layer from the map first. */
+  dispose() {
+    for (const ch of this.chunks) {
+      ch.walls.geometry.dispose();
+      ch.roofs.geometry.dispose();
+      ch.edges.geometry.dispose();
+    }
+    this.wallMat.dispose();
+    this.roofMat.dispose();
+    this.edgeMat.dispose();
+    this.chunks = [];
+    this.scene.clear();
+  }
+
   /** A MapLibre custom layer that draws this model. Safe to re-create after a style change. */
   layer(id: string): CustomLayerInterface {
     let renderer: THREE.WebGLRenderer | null = null;
