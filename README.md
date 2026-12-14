@@ -71,7 +71,8 @@ npm run build
 
 Everywhere else gets generic OSM boxes. A town listed in `public/models/index.json` gets a full model instead:
 every building with its real LiDAR height and a fitted roof (flat, gable, cross-gable or hip). It is drawn by
-three.js in a clean Google-Maps-style look (matte massing, soft shading). Fairfield, CT ships in the repo. The model loads only once you zoom in near the town.
+three.js in a clean Google-Maps-style look (matte massing, soft shading). All 23 towns of Fairfield County, CT ship in
+the repo, one model per town. Models load once you zoom in near a town and are freed when you pan far away.
 
 To build another town (US only for now, because it uses USGS 3DEP LiDAR), first find the LiDAR project name
 that covers it. It is the folder name in the `usgs-lidar-public` S3 bucket, for example `CT_Statewide_B1_2016`.
@@ -86,6 +87,14 @@ python3 -m venv .venv-geo
 
 ```bash
 .venv-geo/bin/python tools/town-model/model_town.py --town Fairfield --region US-CT --lidar CT_Statewide_B1_2016 --out public/models
+```
+
+`--lidar` takes several projects separated by commas (statewide surveys come in blocks; tiles are read from every
+block that overlaps the town). `--buffer-km 0` builds the town alone, so neighbouring towns never overlap. To rebuild
+the whole county, two towns at a time (about an hour; each run peaks around 5 GB of RAM):
+
+```bash
+PATH=$PWD/.venv-geo/bin:$PATH tools/town-model/fairfield_county.sh
 ```
 
 ### Drive & QC mode

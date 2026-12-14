@@ -115,7 +115,6 @@ if (basemapRoadsUrl()) registerRoadData(map, attachRoads(map, basemapRoadsUrl())
 const roads = new RoadMatcher(map, fromLngLat);
 const router = new Router(map, fromLngLat, toLngLat);
 const nav = new Nav(map, router, toLngLat, (m) => toast(m));
-void router.ready();
 (window as unknown as { __map: MLMap }).__map = map;
 
 
@@ -708,7 +707,7 @@ function action(k: string) {
   switch (k) {
     case 'n': void spotCheck(); break;
     case 'escape': if (nav.active) nav.stop(); else endSpot(); break;
-    case 'f': goto.show(); break;
+    case 'f': goto.show(); void router.ready(); break; // build the road graph while the driver types
     case 'p': nav.toggleAutopilot(); break;
     case 'g': rate('good'); break;
     case '1': rate('roof'); break;
