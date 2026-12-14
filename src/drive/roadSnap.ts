@@ -69,6 +69,8 @@ export class RoadMatcher {
   private pOff = 0.5;
   private at: XY = [Infinity, Infinity];
   private lastQuery = 0;
+  /** whole road network loaded (GeoJSON basemap) */
+  private whole = false;
   private map: MLMap;
   private fromLngLat: (lng: number, lat: number) => XY;
   /** last result, for debugging and display */
@@ -91,42 +93,57 @@ export class RoadMatcher {
     return (cx + 1e6) * 2e6 + (cy + 1e6);
   }
 
-  /** Pull road lines the basemap has loaded into a persistent store (tile pieces are de-duplicated). */
+  /**
+   * Pull road lines into a persistent store. A GeoJSON basemap is read once, whole and at full detail; tile copies
+   * are not used there, because tiles at different zooms hold differently simplified copies of each road and the
+   * match would flick between them (the car shakes). Vector tiles are queried as they load, de-duplicated.
+   */
   private ingest(x: number, y: number) {
     this.at = [x, y];
     this.lastQuery = performance.now();
+    if (this.whole) return;
     const m = this.map;
-    const src = m.getSource('transportation') ? { id: 'transportation' } : m.getSource('omt') ? { id: 'omt', sourceLayer: 'transportation' } : null;
-    if (!src) return;
-    const feats = m.querySourceFeatures(src.id, src.sourceLayer ? { sourceLayer: src.sourceLayer } : undefined);
-    for (const f of feats) {
-      const cls = f.properties?.class as string | undefined;
-      if (!cls || !(cls in ROAD_HALF_WIDTH)) continue;
-      const g = f.geometry;
-      const lines = g.type === 'LineString' ? [g.coordinates] : g.type === 'MultiLineString' ? g.coordinates : [];
-      for (const line of lines) {
-        if (line.length < 2) continue;
-        const a = line[0], b = line[line.length - 1];
-        const key = `${cls}|${a[0].toFixed(6)},${a[1].toFixed(6)}|${b[0].toFixed(6)},${b[1].toFixed(6)}|${line.length}`;
-        if (this.keys.has(key)) continue;
-        this.keys.add(key);
-        const pts = new Float64Array(line.length * 2);
-        line.forEach((p, i) => {
-          const q = this.fromLngLat(p[0], p[1]);
-          pts[i * 2] = q[0];
-          pts[i * 2 + 1] = q[1];
-        });
-        const w = this.ways.push({ cls, pts }) - 1;
-        for (let s = 0; s < line.length - 1; s++) {
-          const x0 = Math.min(pts[s * 2], pts[s * 2 + 2]), x1 = Math.max(pts[s * 2], pts[s * 2 + 2]);
-          const y0 = Math.min(pts[s * 2 + 1], pts[s * 2 + 3]), y1 = Math.max(pts[s * 2 + 1], pts[s * 2 + 3]);
-          for (let cx = Math.floor(x0 / CELL); cx <= Math.floor(x1 / CELL); cx++) {
-            for (let cy = Math.floor(y0 / CELL); cy <= Math.floor(y1 / CELL); cy++) {
-              const k = this.cellKey(cx, cy);
-              let list = this.grid.get(k);
-              if (!list) this.grid.set(k, (list = []));
-              list.push(w, s);
-            }
+    const gj = m.getSource('transportation') as unknown as { type?: string; getData?: () => Promise<GeoJSON.GeoJSON> } | undefined;
+    if (gj?.type === 'geojson' && gj.getData) {
+      this.whole = true;
+      gj.getData()
+        .then((data) => {
+          const feats = data.type === 'FeatureCollection' ? data.features : data.type === 'Feature' ? [data] : [];
+          for (const f of feats) this.addFeature(f.properties?.class, f.geometry);
+          this.hyps = [];
+        })
+        .catch(() => (this.whole = false));
+      return;
+    }
+    if (!m.getSource('omt')) return;
+    for (const f of m.querySourceFeatures('omt', { sourceLayer: 'transportation' })) this.addFeature(f.properties?.class, f.geometry);
+  }
+
+  private addFeature(cls: unknown, g: GeoJSON.Geometry | null) {
+    if (typeof cls !== 'string' || !(cls in ROAD_HALF_WIDTH) || !g) return;
+    const lines = g.type === 'LineString' ? [g.coordinates] : g.type === 'MultiLineString' ? g.coordinates : [];
+    for (const line of lines) {
+      if (line.length < 2) continue;
+      const a = line[0], b = line[line.length - 1];
+      const key = `${cls}|${a[0].toFixed(6)},${a[1].toFixed(6)}|${b[0].toFixed(6)},${b[1].toFixed(6)}|${line.length}`;
+      if (this.keys.has(key)) continue;
+      this.keys.add(key);
+      const pts = new Float64Array(line.length * 2);
+      line.forEach((p, i) => {
+        const q = this.fromLngLat(p[0], p[1]);
+        pts[i * 2] = q[0];
+        pts[i * 2 + 1] = q[1];
+      });
+      const w = this.ways.push({ cls, pts }) - 1;
+      for (let s = 0; s < line.length - 1; s++) {
+        const x0 = Math.min(pts[s * 2], pts[s * 2 + 2]), x1 = Math.max(pts[s * 2], pts[s * 2 + 2]);
+        const y0 = Math.min(pts[s * 2 + 1], pts[s * 2 + 3]), y1 = Math.max(pts[s * 2 + 1], pts[s * 2 + 3]);
+        for (let cx = Math.floor(x0 / CELL); cx <= Math.floor(x1 / CELL); cx++) {
+          for (let cy = Math.floor(y0 / CELL); cy <= Math.floor(y1 / CELL); cy++) {
+            const k = this.cellKey(cx, cy);
+            let list = this.grid.get(k);
+            if (!list) this.grid.set(k, (list = []));
+            list.push(w, s);
           }
         }
       }

@@ -813,7 +813,7 @@ function frame(now: number) {
   const matched = st.snap && !!mt && mt.onRoad && Math.abs(st.speed) > 0.5;
   const gh = matched && !steerIn ? (st.speed < 0 ? wrapPi(mt.dir + Math.PI) : mt.dir) : st.heading;
   if (!disp.init) Object.assign(disp, { h: st.heading, cx: 0, cy: 0, init: true });
-  const ease = Math.min(1, dt / 0.15);
+  const ease = Math.min(1, dt / 0.3);
   disp.cx += ((matched ? mt.x - st.x : 0) - disp.cx) * ease;
   disp.cy += ((matched ? mt.y - st.y : 0) - disp.cy) * ease;
   disp.x = st.x + disp.cx;
