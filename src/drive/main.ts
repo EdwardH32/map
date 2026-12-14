@@ -7,7 +7,7 @@ import { MAP_STYLE_NIGHT } from '../config';
 import { buildStyle } from '../map/style';
 import { loadTownIndex, viewOverlapsTown, type TownIndexEntry } from '../map/townIndex';
 import { loadTownModel, ROOF_NAMES, type TownModel } from '../map/townModels';
-import { Car3D } from './car3d';
+import { CarSprite } from './carSprite';
 import './drive.css';
 
 setWorkerUrl(workerUrl);
@@ -85,7 +85,7 @@ function lsSet(key: string, value: unknown) {
 const saved = lsGet(LS_POS, null) as { x: number; y: number; h: number } | null;
 const START = fromLngLat(-73.2562, 41.1417); // downtown Fairfield, Post Rd
 
-const car = new Car3D();
+const car = new CarSprite();
 const st = {
   x: saved?.x ?? START[0],
   y: saved?.y ?? START[1],
@@ -132,6 +132,7 @@ const map = new MLMap({
   interactive: false,
   attributionControl: { compact: true },
 });
+car.addTo(map);
 (window as unknown as { __map: MLMap }).__map = map;
 
 
@@ -160,7 +161,6 @@ function install() {
       },
     });
   }
-  if (!map.getLayer('car')) map.addLayer(car.layer('car')); // last: drawn over everything
   applyVisibility();
   refreshMarks();
   setTarget(target, true);
@@ -778,7 +778,8 @@ function frame(now: number) {
   const ll = toLngLat(st.x, st.y);
   car.lngLat = ll;
   car.heading = st.heading;
-  map.triggerRepaint();
+  car.topDown = st.topDown;
+  car.update();
   const speedZoom = Math.min(1.8, Math.abs(st.speed) / 34);
   map.jumpTo({
     center: ll,
