@@ -92,6 +92,10 @@ python3 -m venv .venv-geo
 
 Open `/drive.html` (or Settings → *Test-drive the 3D town models*). Drive with WASD, Shift to boost. The car snaps
 to the road you are driving along (steer to pull off, **K** toggles it).
+**F** opens navigation: search an address or `#building`, and you get a route with a turn-by-turn banner, ETA,
+optional voice prompts and automatic rerouting. **P** turns on autopilot, which drives the route for you (brake to
+take over). With the local GeoJSON basemap (artifact build) routing runs on the device over the road graph;
+otherwise it asks OSRM.
 Press **N** to jump to a random building in town and rate it: **G** good, **1** roof wrong, **2** height wrong,
 **3** footprint wrong, **4** other, **M** a building is missing here. Random spot checks give an honest error rate
 with a 95% confidence interval; **X** exports every rating as JSON (with coordinates) to feed back into the pipeline.

@@ -8,7 +8,9 @@ import { buildStyle } from '../map/style';
 import { loadTownIndex, viewOverlapsTown, type TownIndexEntry } from '../map/townIndex';
 import { loadTownModel, ROOF_NAMES, type TownModel } from '../map/townModels';
 import { CarSprite } from './carSprite';
+import { GotoDialog, Nav, fmtDist, type Destination, type SearchHit } from './nav';
 import { RoadMatcher } from './roadSnap';
+import { Router } from './router';
 import './drive.css';
 
 setWorkerUrl(workerUrl);
@@ -137,6 +139,9 @@ const map = new MLMap({
 });
 car.addTo(map);
 const roads = new RoadMatcher(map, fromLngLat);
+const router = new Router(map, fromLngLat, toLngLat);
+const nav = new Nav(map, router, toLngLat, (m) => toast(m));
+void router.ready();
 (window as unknown as { __map: MLMap }).__map = map;
 
 
@@ -165,6 +170,7 @@ function install() {
       },
     });
   }
+  nav.install();
   applyVisibility();
   refreshMarks();
   setTarget(target, true);
@@ -624,7 +630,8 @@ function renderPanel() {
       : '<div class="tgt dim">No building targeted</div>';
   panel.innerHTML = `
     <div class="ph">${spot >= 0 ? '<span class="badge">SPOT CHECK</span>' : 'Free drive'}
-      <button class="chip spot-btn" data-k="n"><kbd>N</kbd> ${spot >= 0 ? 'skip' : 'random spot check'}</button></div>
+      <span class="row"><button class="chip" data-k="f"><kbd>F</kbd> go to…</button>
+      <button class="chip spot-btn" data-k="n"><kbd>N</kbd> ${spot >= 0 ? 'skip' : 'spot check'}</button></span></div>
     ${tgt}
     <div class="keys-rate">
       <button class="chip good" data-k="g"><kbd>G</kbd> good</button><button class="chip" data-k="1"><kbd>1</kbd> roof</button>
@@ -648,12 +655,70 @@ function renderMode() {
   modeEl.textContent = bits.join(' · ');
 }
 
+/* ---------------------------------- navigation ---------------------------------- */
+
+function destOf(i: number): Destination | null {
+  if (!town || !entry || i < 0) return null;
+  const [ox, oy] = entry.origin3857;
+  return { x: town.info.cx[i] + ox, y: town.info.cy[i] + oy, label: addressOf(i) || `Building #${i}`, idx: i };
+}
+
+/** Destination search: street addresses, building numbers (#123), or a random building. */
+function searchDest(q: string): SearchHit[] {
+  if (!town || !entry) return [];
+  const n = town.info.cx.length;
+  const k = 1 / Math.cos(Math.atan(Math.sinh(st.y / R)));
+  const away = (i: number) => {
+    const d = destOf(i)!;
+    return `#${i} · ${fmtDist(Math.hypot(d.x - st.x, d.y - st.y) / k).replace('now', 'here')} away`;
+  };
+  const hit = (i: number, sub?: string): SearchHit => ({ label: addressOf(i) || `Building #${i}`, sub: sub ?? away(i), pick: () => destOf(i) });
+  const out: SearchHit[] = [];
+  if (!q) {
+    out.push({
+      label: 'Random building',
+      sub: 'somewhere in town',
+      pick: () => (inTown.length ? destOf(inTown[Math.floor(Math.random() * inTown.length)]) : null),
+    });
+    if (target >= 0) out.push(hit(target, `targeted · ${away(target)}`));
+    return out;
+  }
+  const num = /^#?(\d+)$/.exec(q);
+  if (num && q.startsWith('#') && +num[1] < n) out.push(hit(+num[1]));
+  if (addr) {
+    const ql = q.toLowerCase();
+    const seen = new Set<string>();
+    const starts: number[] = [], within: number[] = [];
+    for (let i = 0; i < addr.labels.length && starts.length < 8; i++) {
+      const l = addr.labels[i];
+      if (!l || seen.has(l)) continue;
+      const at = l.toLowerCase().indexOf(ql);
+      if (at < 0) continue;
+      seen.add(l);
+      (at === 0 ? starts : within).push(i);
+    }
+    for (const i of [...starts, ...within].slice(0, 8 - out.length)) out.push(hit(i));
+  }
+  if (!out.length && num && +num[1] < n) out.push(hit(+num[1]));
+  return out;
+}
+
+function navigateTo(d: Destination) {
+  const reversing = st.speed < -0.5;
+  toast(`Route to ${d.label}`);
+  void nav.go(d, [st.x, st.y], reversing ? wrapPi(st.heading + Math.PI) : st.heading);
+}
+
+const goto = new GotoDialog(searchDest, navigateTo);
+
 /* ------------------------------------ input ------------------------------------- */
 
 function action(k: string) {
   switch (k) {
     case 'n': spotCheck(); break;
-    case 'escape': endSpot(); break;
+    case 'escape': if (nav.active) nav.stop(); else endSpot(); break;
+    case 'f': goto.show(); break;
+    case 'p': nav.toggleAutopilot(); break;
     case 'g': rate('good'); break;
     case '1': rate('roof'); break;
     case '2': rate('height'); break;
@@ -682,12 +747,13 @@ function action(k: string) {
 
 addEventListener('keydown', (e) => {
   if (e.metaKey || e.ctrlKey || (e.target as HTMLElement).tagName === 'TEXTAREA') return;
+  if (goto.open) return;
   if ($('export').classList.contains('open')) {
     if (e.key === 'Escape') closeExport();
     return;
   }
   const k = e.key.toLowerCase();
-  if (['arrowup', 'arrowdown', 'arrowleft', 'arrowright', ' '].includes(k)) e.preventDefault();
+  if (['arrowup', 'arrowdown', 'arrowleft', 'arrowright', ' ', 'f'].includes(k)) e.preventDefault(); // f: don't type into the search box it opens
   keys.add(k);
   if (!e.repeat) action(k);
 });
@@ -763,6 +829,16 @@ function frame(now: number) {
   if (keys.has(' ')) st.speed -= sgn * Math.min(Math.abs(st.speed), 24 * dt);
   if (st.speed > vmax) st.speed = Math.max(vmax, st.speed - 10 * dt);
   st.speed = Math.max(-10, st.speed);
+  // Autopilot: holds the speed the route allows (slowing for turns, stopping at the end). Braking takes over.
+  if (nav.autopilot && nav.active) {
+    if (throttle < 0 || keys.has(' ')) {
+      nav.autopilot = false;
+      toast('Autopilot off');
+    } else if (throttle === 0) {
+      const v = nav.targetSpeed();
+      if (v !== null) st.speed += Math.max(-6 * dt, Math.min(4 * dt, v - st.speed));
+    }
+  }
 
   const grip = Math.min(1, Math.abs(st.speed) / 4) / (1 + Math.abs(st.speed) / 28);
   st.heading = wrapPi(st.heading + steerIn * 2.0 * grip * Math.sign(st.speed || 1) * dt);
@@ -790,8 +866,10 @@ function frame(now: number) {
     const reversing = st.speed < 0;
     const travel = reversing ? wrapPi(st.heading + Math.PI) : st.heading;
     const m = roads.update(st.x, st.y, travel, st.speed, k);
-    if (st.snap && !steerIn && Math.abs(st.speed) > 1.5 && m.onRoad) {
-      const t = roads.ahead((7 + 0.55 * Math.abs(st.speed)) * k, k);
+    const auto = nav.autopilot && nav.active;
+    if (!steerIn && Math.abs(st.speed) > 1.5 && (auto || (st.snap && m.onRoad))) {
+      // autopilot follows the route through junctions; plain snap keeps to the road it is on
+      const t = (auto && nav.steerPoint(6 + 0.45 * Math.abs(st.speed))) || (st.snap && m.onRoad ? roads.ahead((7 + 0.55 * Math.abs(st.speed)) * k, k) : null);
       if (t) {
         const dir = Math.atan2(t[0] - st.x, t[1] - st.y);
         const want = reversing ? wrapPi(dir + Math.PI) : dir;
@@ -801,6 +879,8 @@ function frame(now: number) {
     assistYaw += (assistTarget - assistYaw) * Math.min(1, dt * (steerIn ? 12 : 3.5));
     st.heading = wrapPi(st.heading + assistYaw * dt);
   }
+
+  nav.update(now, st.x, st.y, st.heading, st.speed);
 
   // Orbit (Q/E) and a chase camera that lags slightly behind the car's heading.
   if (down('q')) st.orbit = wrapPi(st.orbit - 1.6 * dt);
@@ -855,4 +935,4 @@ requestAnimationFrame(frame);
 loadTown().catch((err) => {
   loading.textContent = `Could not load the town model: ${err}`;
 });
-(window as unknown as { __drive: unknown }).__drive = { st, keys, spotCheck, summary, getTown: () => town, setTarget, roads, disp };
+(window as unknown as { __drive: unknown }).__drive = { st, keys, spotCheck, summary, getTown: () => town, setTarget, roads, disp, nav, router, navigateTo, destOf, searchDest };

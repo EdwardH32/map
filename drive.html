@@ -23,12 +23,21 @@
         <span><kbd>Q</kbd><kbd>E</kbd> orbit · <kbd>R</kbd> reset</span>
         <span>scroll / <kbd>-</kbd><kbd>=</kbd> zoom</span>
         <span><kbd>[</kbd><kbd>]</kbd> tilt · <kbd>C</kbd> top-down</span>
+        <span><kbd>F</kbd> navigate to… · <kbd>P</kbd> autopilot</span>
         <span><kbd>N</kbd> random spot check · <kbd>Esc</kbd> stop</span>
         <span><kbd>V</kbd> ghost · <kbd>B</kbd> model/boxes · <kbd>K</kbd> snap to road</span>
         <span><kbd>L</kbd> building numbers · <kbd>H</kbd> hide help</span>
       </div>
     </div>
     <div id="panel"></div>
+    <div id="nav" hidden></div>
+    <div id="goto" role="dialog" aria-label="Navigate to">
+      <div class="box">
+        <input id="goto-q" type="search" placeholder="Address or #building number" autocomplete="off" spellcheck="false" />
+        <div id="goto-list"></div>
+        <div class="hint dim">Enter to go · Esc to close</div>
+      </div>
+    </div>
     <div id="speedo"><span id="speed">0</span><small>mph</small><div id="mode"></div></div>
     <div id="toast"></div>
     <div id="touch">

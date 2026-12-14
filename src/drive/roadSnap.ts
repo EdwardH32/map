@@ -33,6 +33,44 @@ const REQUERY_MS = 600;
 
 const wrapPi = (a: number) => Math.atan2(Math.sin(a), Math.cos(a));
 
+type GeoJSONish = { type?: string; getData?: () => Promise<GeoJSON.GeoJSON> };
+const roadData = new WeakMap<MLMap, Promise<GeoJSON.FeatureCollection | null>>();
+const safeSource = (m: MLMap) => {
+  try {
+    return m.getSource('transportation') ?? m.getSource('omt');
+  } catch {
+    return undefined; // no style yet
+  }
+};
+const hasRoadGeoJSON = (m: MLMap) => {
+  const src = safeSource(m) as unknown as GeoJSONish | undefined;
+  return src?.type === 'geojson' && !!src.getData;
+};
+
+/** The whole road network as GeoJSON, read once per map, if the basemap is local GeoJSON (else null). */
+export function roadGeoJSON(m: MLMap): Promise<GeoJSON.FeatureCollection | null> {
+  let p = roadData.get(m);
+  if (p) return p;
+  const load = async (): Promise<GeoJSON.FeatureCollection | null> => {
+    // wait for the style to have its sources (up to ~20 s)
+    for (let i = 0; i < 80 && !safeSource(m); i++) await new Promise((r) => setTimeout(r, 250));
+    if (!hasRoadGeoJSON(m)) return null;
+    for (let i = 0; i < 40; i++) {
+      try {
+        const data = await (m.getSource('transportation') as unknown as GeoJSONish).getData!();
+        if (data.type === 'FeatureCollection' && data.features.length) return data;
+      } catch {
+        /* source still loading */
+      }
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    return null;
+  };
+  p = load();
+  roadData.set(m, p);
+  return p;
+}
+
 interface Way {
   cls: string;
   /** x, y pairs in mercator metres */
@@ -103,16 +141,13 @@ export class RoadMatcher {
     this.lastQuery = performance.now();
     if (this.whole) return;
     const m = this.map;
-    const gj = m.getSource('transportation') as unknown as { type?: string; getData?: () => Promise<GeoJSON.GeoJSON> } | undefined;
-    if (gj?.type === 'geojson' && gj.getData) {
+    if (hasRoadGeoJSON(m)) {
       this.whole = true;
-      gj.getData()
-        .then((data) => {
-          const feats = data.type === 'FeatureCollection' ? data.features : data.type === 'Feature' ? [data] : [];
-          for (const f of feats) this.addFeature(f.properties?.class, f.geometry);
-          this.hyps = [];
-        })
-        .catch(() => (this.whole = false));
+      roadGeoJSON(m).then((fc) => {
+        if (!fc) return void (this.whole = false);
+        for (const f of fc.features) this.addFeature(f.properties?.class, f.geometry);
+        this.hyps = [];
+      });
       return;
     }
     if (!m.getSource('omt')) return;
