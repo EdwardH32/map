@@ -8,7 +8,7 @@ import { buildStyle } from '../map/style';
 import { loadTownIndex, viewOverlapsTown, type TownIndexEntry } from '../map/townIndex';
 import { loadTownModel, ROOF_NAMES, type TownModel } from '../map/townModels';
 import { CarSprite } from './carSprite';
-import { RoadSnapper } from './roadSnap';
+import { RoadMatcher } from './roadSnap';
 import './drive.css';
 
 setWorkerUrl(workerUrl);
@@ -136,7 +136,7 @@ const map = new MLMap({
   attributionControl: { compact: true },
 });
 car.addTo(map);
-const roads = new RoadSnapper(map, fromLngLat);
+const roads = new RoadMatcher(map, fromLngLat);
 (window as unknown as { __map: MLMap }).__map = map;
 
 
@@ -526,6 +526,8 @@ function spotCheck() {
   st.heading = st.camBearing = wrapPi(th + Math.PI);
   st.speed = 0;
   st.orbit = 0;
+  roads.reset();
+  disp.init = false;
   setTarget(i, true);
 }
 
@@ -739,6 +741,11 @@ let lastSave = 0;
 /** snap-to-road steering assist, current turn rate (rad/s) */
 let assistYaw = 0;
 let bonkUntil = 0;
+/**
+ * Where the car is drawn: the map-matched position (Waze draws the matched location, not the raw one). Only the
+ * correction from raw to matched is eased, so the car never trails behind along the road.
+ */
+const disp = { x: 0, y: 0, h: 0, cx: 0, cy: 0, init: false };
 
 function frame(now: number) {
   const dt = Math.min(0.05, (now - last) / 1000);
@@ -776,16 +783,18 @@ function frame(now: number) {
       st.x = nx;
       st.y = ny;
     }
-    // Snap to road (pure pursuit): aim at a point a little way ahead on the road we're driving along and steer
-    // towards it. The assist turns a virtual wheel with some inertia (turn rate eases in and out, capped), so the
-    // car glides onto the road and round its bends with no sideways sliding. Steering hands control straight back.
+    // Snap to road, the Waze way: an HMM map matcher picks the road we are on (see roadSnap.ts), then the car is
+    // steered at a point a little way ahead along that road (pure pursuit, with a virtual wheel that eases in and
+    // out). Steering hands control straight back; drive off the road and the matcher's off-road state takes over.
     let assistTarget = 0;
-    if (st.snap && !steerIn && Math.abs(st.speed) > 1.5) {
-      const reversing = st.speed < 0;
-      const travel = reversing ? wrapPi(st.heading + Math.PI) : st.heading;
-      const p = roads.pursue(st.x, st.y, travel, k, st.speed);
-      if (p) {
-        const want = reversing ? wrapPi(p.dir + Math.PI) : p.dir;
+    const reversing = st.speed < 0;
+    const travel = reversing ? wrapPi(st.heading + Math.PI) : st.heading;
+    const m = roads.update(st.x, st.y, travel, st.speed, k);
+    if (st.snap && !steerIn && Math.abs(st.speed) > 1.5 && m.onRoad) {
+      const t = roads.ahead((7 + 0.55 * Math.abs(st.speed)) * k, k);
+      if (t) {
+        const dir = Math.atan2(t[0] - st.x, t[1] - st.y);
+        const want = reversing ? wrapPi(dir + Math.PI) : dir;
         assistTarget = Math.max(-0.9, Math.min(0.9, wrapPi(want - st.heading) * 2.2)); // rad/s
       }
     }
@@ -798,9 +807,21 @@ function frame(now: number) {
   if (down('e')) st.orbit = wrapPi(st.orbit + 1.6 * dt);
   st.camBearing = wrapPi(st.camBearing + wrapPi(st.heading - st.camBearing) * Math.min(1, dt * 3.5));
 
-  const ll = toLngLat(st.x, st.y);
+  // Display position: ease towards the matched point on the road and the road's bearing (Waze's segment curver
+  // does this job), or towards the raw position when off road, steering, or with snap off.
+  const mt = roads.last;
+  const matched = st.snap && !!mt && mt.onRoad && Math.abs(st.speed) > 0.5;
+  const gh = matched && !steerIn ? (st.speed < 0 ? wrapPi(mt.dir + Math.PI) : mt.dir) : st.heading;
+  if (!disp.init) Object.assign(disp, { h: st.heading, cx: 0, cy: 0, init: true });
+  const ease = Math.min(1, dt / 0.15);
+  disp.cx += ((matched ? mt.x - st.x : 0) - disp.cx) * ease;
+  disp.cy += ((matched ? mt.y - st.y : 0) - disp.cy) * ease;
+  disp.x = st.x + disp.cx;
+  disp.y = st.y + disp.cy;
+  disp.h = wrapPi(disp.h + wrapPi(gh - disp.h) * Math.min(1, dt / 0.15));
+  const ll = toLngLat(disp.x, disp.y);
   car.lngLat = ll;
-  car.heading = st.heading;
+  car.heading = disp.h;
   car.topDown = st.topDown;
   car.update();
   const speedZoom = Math.min(1.8, Math.abs(st.speed) / 34);
@@ -834,4 +855,4 @@ requestAnimationFrame(frame);
 loadTown().catch((err) => {
   loading.textContent = `Could not load the town model: ${err}`;
 });
-(window as unknown as { __drive: unknown }).__drive = { st, keys, spotCheck, summary, getTown: () => town, setTarget, roads };
+(window as unknown as { __drive: unknown }).__drive = { st, keys, spotCheck, summary, getTown: () => town, setTarget, roads, disp };
